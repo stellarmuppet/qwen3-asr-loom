@@ -427,6 +427,33 @@ logic error. Full zh transcripts match exactly.
   utterances, and a CPU optimization pass if CPU latency becomes a
   deployment target.
 
+### 2026-12-25, Vulkan/RADV portability trial (experimental)
+
+- No source changes were required to run the package through Vulkan/RADV
+  (`AMD Radeon Pro W7900 (RADV NAVI31)`, Mesa 26.3.2, Vulkan 1.4.363,
+  `vulkan://GPU-000000004c0000000000000000000000`) on GPU 1.
+  `loom-serve --device=vulkan://... --pool_backing=fixed|elastic --model=model.json --preset=default`
+  registers 4 commands / 42 command-used kernels with 0 errors/warnings.
+  Smoke and boundary suites pass unchanged on Vulkan (exact zh transcript,
+  en WER 0.0556, tokenizer byte oracle, 480000-frame max, over-limit 400,
+  disconnect recovery).
+- Serving benchmark (`test/bench_asr.py`, warm repeats 5, fixed backing;
+  scratch/bench_vulkan.json): warm TTFS p50 228.2 / 1116.3 / 2501.3 ms for
+  2 / 8 / 20 s buckets (+6.2% / +4.1% / +1.8% vs native AMDGPU 214.9 /
+  1071.8 / 2455.8 ms), WER identical (weighted 0.0323). Fixed pool committed
+  4,341,944,656 B storage + 146,800,640 B workspace on Vulkan; elastic also
+  worked.
+- Isolated `dispatch_complete` (`scratch/bench_kernels_vulkan.json`, target
+  `spirv:vulkan1.3+bda+subgroup32+reductions+hal`, same shapes as native):
+  `fbank_power` 1957.0 µs p50 (-21% vs native), `enc_layernorm` 48.7 µs,
+  `enc_fc1` 2917.8 µs, `enc_attn_weights` 328.1 µs, `dec_rmsnorm` 68.8 µs,
+  `dec_q` 2338.9 µs, `dec_gate` 6928.5 µs, `dec_down` 6832.9 µs (linear/
+  norm/attention 30–62% slower than native AMDGPU); all correctness passed.
+- Offline generic `spirv:vulkan1.3+bda` lacks `workgroup.reduce` and
+  `workgroup.size` contracts; the device-selected Vulkan profile works
+  automatically. For offline `loom-benchmark`/`loom-compile`, append
+  `+subgroup32+reductions+hal` (or let the device select the profile).
+
 ## Remaining limits
 
 - v0 is cold full-context decode at utterance commit; no half-streaming

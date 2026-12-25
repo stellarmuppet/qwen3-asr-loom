@@ -90,6 +90,19 @@ activates the 4.08 GB parameter set (streaming from local NVMe is fast; from
 the `/archive` SSD it is disk-bound). Check `/v1/status` for
 `registration: ready` and `parameters.primary.phase: ready`.
 
+A Vulkan backend is also buildable from the same Loom sources with no model
+changes (validated on RADV/Mesa, `vulkan://GPU-000000004c0000000000000000000000`
+= GPU 1):
+
+```sh
+/my/venv/bin/loom-serve --device=vulkan://GPU-000000004c0000000000000000000000 \
+  --pool_backing=fixed --model=model.json --preset=default \
+  --listen=127.0.0.1:18083
+```
+
+Both fixed and elastic backing work on Vulkan; fixed eagerly commits the
+weights during load.
+
 Transcribe a recording:
 
 ```sh
@@ -227,12 +240,41 @@ These are single-dispatch microbenchmarks, not serving numbers. Full compile
 reports, per-request server timings, and validation evidence are in
 [`docs/porting-notes.md`](docs/porting-notes.md).
 
+### Vulkan (RADV) comparison
+
+The same model card, programs, and kernels also run on Vulkan via system
+RADV (`AMD Radeon Pro W7900 (RADV NAVI31)`, Mesa 26.3.2, Vulkan 1.4.363,
+device URI above), with **no source changes or repairs**. Smoke (including
+the prompt tokenizer oracle and transcript checks) and boundary (including
+30 s max length and disconnect recovery) pass on Vulkan. Serving latency
+(`test/bench_asr.py`, fixed backing, same fixtures and warm repeats 5):
+
+| Case | Native AMDGPU warm p50 | Vulkan warm p50 | Delta | WER |
+| --- | ---: | ---: | ---: | ---: |
+| `short_2s` (zh) | 214.9 ms | 228.2 ms | +6.2% | 0.0000 |
+| `med_8s` (en) | 1071.8 ms | 1116.3 ms | +4.1% | 0.0500 |
+| `long_20s` (mixed) | 2455.8 ms | 2501.3 ms | +1.8% | 0.0278 |
+
+Isolated `dispatch_complete` kernels show a mixed picture: the 30 s
+`fbank_power` kernel is ~21% **faster** on Vulkan (1957 vs 2480 µs p50),
+while the portable BF16 linear/norm/attention kernels are ~30–62% slower
+(e.g. `enc_fc1` 2918 vs 1801 µs, `dec_q` 2339 vs 1598 µs, `dec_gate`
+6929 vs 4915 µs, `dec_down` 6833 vs 5260 µs; `dec_rmsnorm` 69 vs 23 µs).
+The end-to-end gap is much smaller than the isolated prefill kernels because
+decode stages run single-token shapes where dispatch overhead dominates.
+Offline compilation with the bare `spirv:vulkan1.3+bda` profile rejects
+`workgroup.reduce`/`workgroup.size`; `loom-serve --device=vulkan` selects the
+device profile automatically, while offline tools need
+`--target=spirv:vulkan1.3+bda+subgroup32+reductions+hal`.
+
 **Caveats:** the English/mixed WER differences from the float32 reference
 are BF16 near-tie filler/punctuation choices (e.g. `Uh huh`/`Mhm`/`Hmm`,
 `, but`/`. But`); in a BF16 PyTorch reference run the first-token logits were
 exactly tied (35.5/35.5 between two filler token IDs). CPU timings use a
 single warm repeat per bucket. Numbers are from the specific host and 204 W
-GPU cap above; expect different absolute latencies on other hardware.
+GPU cap above; expect different absolute latencies on other hardware. The
+Vulkan result is experimental (RADV/W7900 only); the validated production
+targets remain native AMDGPU (`amdgpu://1`) and CPU (`--device=task`).
 
 ## Known limits
 

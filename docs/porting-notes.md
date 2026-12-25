@@ -454,6 +454,118 @@ logic error. Full zh transcripts match exactly.
   automatically. For offline `loom-benchmark`/`loom-compile`, append
   `+subgroup32+reductions+hal` (or let the device select the profile).
 
+### 2026-12-25, optimization pass (sw-gra.11, code commit 52d2475)
+
+Scope, driven by the third-party review of `44356f3`: replace the scalar
+FP32-per-row BF16 projections with native matrix-core kernels while keeping
+portable fallbacks, remove repeated weight reads in prefill, optimize encoder
+convolution and single-token decode, and cut attention/norm/argmax overhead.
+All host/device caps were unchanged (GPU 1 `amdgpu://1`, 204 W board cap).
+GPU runs used the workspace `gpu-lock` (`owner=lead`, `bead=sw-gra.11`,
+clean preflight, 0 s wait) with the whole server lifecycle wrapped; CPU-only
+runs did not take the lock, per `docs/gpu-lock.md`.
+
+Changes:
+- **Wave32 BF16 WMMA linear family** (`qwen_asr.linear` in `audio.cxx`):
+  `v_wmma_f32_16x16x16_bf16` tiled projection with 64-token (4x16) token tiles
+  for prefill (`<= 32` tokens uses one 16-token tile), dynamic bias/GELU/
+  residual/position epilogues through a 1 KiB workgroup result stage, portable
+  scalar fallback provider for CPU/Vulkan, and `wmma_ok` shape gating so
+  non-16-multiple test shapes stay on the fallback. Provider is selected only
+  on the validated `amdgpu:gfx11-generic` target; compile report VGPR 72,
+  occupancy 75%, 0 spills.
+- **Single-token GEMV path**: vectorized `BFloat8`/`Float8` dot (lane-step
+  loop portable across subgroup widths) for `tokens == 1` and columns
+  divisible by 256; used by decode projections and `lm_head`; scalar path for
+  other target/shape cases.
+- **Conv2/conv3 decomposition**: `conv2_im2col` / `conv3_im2col` gather to
+  BF16 patches, then reused WMMA projection with bias+GELU; internal conv2/
+  conv3 layout is pixel-major `[pixels, 480]` and `conv3_pack` now reads that
+  layout. Encode workspace grows by the 207 MiB max im2col buffer (reused for
+  conv3).
+- **Vectorized LayerNorm/RMSNorm**: `BFloat8` loads/stores with lane-strided
+  chunks; small-dimension (`DimN % 256 != 0`) test shapes keep the scalar
+  body. Encoder LayerNorm and decoder RMSNorm mean-square/mean remain F32.
+- **Two-stage argmax**: 1024-workgroup partial max/index reduction into a
+  small scratch buffer followed by a 1-workgroup final reduction (6.4 us +
+  2.3 us vs ~715 us).
+- **Flash decode attention** (`qwen_asr_dec_decode_attn_stage1/2`, AMDGPU
+  target only): 64-key blocks (up to 16 blocks/context) compute block-local
+  QK/softmax/PV partials in a 256-byte workgroup score stage; stage 2 merges
+  block partials with the standard max-rescale formula and writes BF16 output.
+  CPU/Vulkan select the fallback providers that run the legacy decode
+  attention bodies. Prefill attention also uses `BFloat4` dot/`Float4` value
+  paths with branch-free unroll on wave32; generic paths remain for other
+  subgroup widths.
+- Tests: added `test_linear_tile_*` (tokens 1/20/70, plain/GELU/residual) and
+  `test_layernorm_wide` (1024) kernels/fixtures; unit suite is now 8 cases
+  per target.
+
+Validation (all on the dev host, 204 W cap, `hrx-system` @ `ad1e21cf40`):
+- GPU kernel unit suite under `gpu-lock` functional: `frontend_test.loom` 2
+  cases + `encoder_kernels_test.loom` 8 cases pass on `amdgpu://1`; same 8
+  cases pass on `x86:avx2` (`--device=task`).
+- Final GPU server benchmark under `gpu-lock` benchmark (fresh server,
+  `--device=amdgpu://1 --pool_backing=elastic --memory_bytes=8gib
+  --workers=8 --model=model.json --preset=default`; registration ready with
+  0 errors/0 warnings, 4 commands / 47 command-used kernels / 61 entries
+  incl. 14 reused, ~0.92 s):
+  smoke (all checks, English WER 0.0556) and boundary (empty, 1 s silence,
+  30 s max, over-limit 400, disconnect recovery) pass. `bench_asr.py
+  --warm-repeats 5`:
+
+  | case | cold ms | warm TTFS p50 / p95 ms | RTF p50 | WER | baseline 44356f3 p50 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | short_2s (zh) | 52.9 | 49.4 / 49.9 | 0.025 | 0.0000 | 214.9 ms |
+  | med_8s (en) | 233.1 | 232.2 / 233.8 | 0.029 | 0.0500 | 1071.8 ms |
+  | long_20s (mixed) | 425.6 | 423.6 / 424.3 | 0.021 | 0.0278 | 2455.8 ms |
+
+  Weighted WER 0.0323 (unchanged); warm transcripts are identical to the
+  pre-optimization baseline. Pool parameters `4,076,109,824` B; peak pool
+  commitment `4,747,198,464` B (4.42 GiB); workspace commitment
+  `488,239,104` B (466 MiB). All three buckets now meet the ≤250 ms p50 /
+  ≤500 ms p95 TTFS target. Speedups vs `44356f3`: 4.35x / 4.62x / 5.80x.
+  Evidence: `scratch/opt/final_gpu_bench.json`,
+  `scratch/opt/final_gpu_status.json`, `scratch/opt/final_gpu_run.log`.
+- Final CPU server (`--device=task --pool_backing=fixed --preset=cpu`,
+  outside GPU lock): smoke and boundary pass; `bench_asr.py --warm-repeats 1`:
+  cold/warm p50 `4754.3 / 4740.4` ms (RTF 2.370), `15188.1 / 15215.5` ms
+  (RTF 1.902), `34913.9 / 34437.8` ms (RTF 1.722); weighted WER 0.0323
+  (same transcripts). CPU is about 2–2.6x faster than `44356f3`
+  (RTF 4.2–5.0 -> 1.7–2.4). Evidence: `scratch/opt/final_cpu_bench.json`.
+- Final Vulkan/RADV smoke + benchmark under `gpu-lock` benchmark (fixed
+  backing, ready 0 errors/0 warnings, 47 kernels/4 commands): smoke passes;
+  warm p50 `152.2 / 648.8 / 1481.4` ms, p95 `161.1 / 675.4 / 1539.5` ms,
+  weighted WER 0.0323; fixed pool reserved/committed `4,899,787,344` B,
+  workspace `704,643,072` B. This is 33–42% faster than the
+  pre-optimization Vulkan numbers (`228.2 / 1116.3 / 2501.3` ms) but
+  2.8–3.5x slower than optimized native AMDGPU because WMMA prefill/conv and
+  flash-decode providers are AMDGPU-targeted. Evidence:
+  `scratch/opt/final_vulkan_bench.json`,
+  `scratch/opt/final_vulkan_status.json`.
+- Isolated kernel benchmark under `gpu-lock` benchmark
+  (`scratch/opt/final_gpu_kernels.json`, all correctness passed, 0 spills;
+  pre-optimization p50 in parentheses): `enc_fc1_390` 164.8 us (1800.7),
+  `dec_q_408` 192.4 us (1598.4), `dec_gate_408` 400.3 us (4914.5),
+  `dec_down_408` 526.4 us (5259.7), `enc_layernorm_390` 4.5 us (15.2),
+  `dec_rmsnorm_408` 6.1 us (23.2), `conv2_8s` 954.9 us (86398.1),
+  `conv3_8s` 252.2 us (41302.2), `dec_q_1` 6.5 us (44.5), `dec_gate_1`
+  14.3 us (114.7), `dec_down_1` 15.1 us (101.8), `dec_lm_head_1` 871.9 us
+  (3339.8). Full final table is in `README.md`.
+- Profiling during the pass (IRE HAL dispatch-event capture) confirmed the
+  dominant initial costs were conv2+conv3 (~125 ms of 8 s cold chain),
+  decoder prefill scalar projections (~200 ms) and per-token decode
+  attention/linear (~25 ms/token); after the pass the decode linear/lm_head
+  path is HBM-bandwidth-limited (~650–720 GB/s measured on the
+  622 MB lm_head).
+
+Remaining optimization opportunities (not required for the latency target):
+LDS-staged/larger-tile or split-K WMMA prefill (72 VGPR / 75% occupancy limits
+low-token-count wave count), fusing RMSNorm/RoPE/SwiGLU or adjacent projections
+to cut per-layer launches, applying the block-partial scheme to prefill and
+encoder attention, spinning conv1/fbank further, and optionally enabling a
+Vulkan cooperative-matrix provider where the device profile exposes it.
+
 ## Remaining limits
 
 - v0 is cold full-context decode at utterance commit; no half-streaming

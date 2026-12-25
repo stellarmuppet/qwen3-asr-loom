@@ -73,21 +73,22 @@ ln -sfn ~/.cache/huggingface/hub/models--Qwen--Qwen3-ASR-1.7B-hf/snapshots/bcd2b
 ## Serving
 
 ```sh
-# GPU (W7900, GPU 1): ~4.4 GiB parameters + ~0.3 GiB workspace in the pool
+# GPU (W7900, GPU 1): ~4.4 GiB peak in the pool (3.80 GiB parameters + ~0.47 GiB workspace)
 /my/venv/bin/loom-serve --device=amdgpu://1 --pool_backing=elastic \
   --memory_bytes=8gib --model=model.json --preset=default \
   --listen=127.0.0.1:18080
 
-# CPU: fixed backing, ~4.4 GiB weights + up to ~0.4 GiB workspace
+# CPU: fixed backing, ~4.4 GiB weights + workspace
 /my/venv/bin/loom-serve --device=task --pool_backing=fixed \
   --model=model.json --preset=cpu --listen=127.0.0.1:18081
 ```
 
 On the dev host use
 `/home/stella/workspace/venvs/hrx-serve/bin/loom-serve`. Registration compiles
-the 4 command stages / 73 kernels and is ready in ~0.7 s; the first request
-activates the 4.08 GB parameter set (streaming from local NVMe is fast; from
-the `/archive` SSD it is disk-bound). Check `/v1/status` for
+the 4 command stages / 47 command-used kernels (61 compiled entries including
+14 reused kernels, 0 errors/warnings) and is ready in ~0.9 s; the first
+request activates the 4.08 GB parameter set (streaming from local NVMe is
+fast; from the `/archive` SSD it is disk-bound). Check `/v1/status` for
 `registration: ready` and `parameters.primary.phase: ready`.
 
 A Vulkan backend is also buildable from the same Loom sources with no model
@@ -100,8 +101,9 @@ changes (validated on RADV/Mesa, `vulkan://GPU-000000004c0000000000000000000000`
   --listen=127.0.0.1:18083
 ```
 
-Both fixed and elastic backing work on Vulkan; fixed eagerly commits the
-weights during load.
+Both fixed and elastic backing worked in the pre-optimization trial; the
+optimization-pass benchmark above uses fixed backing, which eagerly commits
+the weights during load.
 
 Transcribe a recording:
 
@@ -180,7 +182,8 @@ within ~0.1–0.5% on these runs.
   checkpoint served from the verified local NVMe copy (not `/archive`)
 - **Toolchain:** `stellarmuppet/hrx-system` `main` @ `ad1e21cf40`, staged
   tools in `/home/stella/workspace/venvs/hrx-serve/bin`; model code commit
-  `76865c2`; BF16 native weights/activations (no quantization)
+  `52d2475` (pre-optimization baseline `44356f3`); BF16 native
+  weights/activations (no quantization)
 
 ### Serving latency and WER
 
@@ -198,70 +201,88 @@ not a broad corpus evaluation.
 
 | Case | Audio | GPU cold TTFS | GPU warm TTFS p50 / p95 | GPU RTF p50 | CPU warm TTFS | CPU RTF p50 | WER (both targets) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `short_2s` (zh) | 2.0 s | 524.5 ms | 214.9 / 216.1 ms | 0.107 | 9395.8 ms | 4.698 | 0.0000 |
-| `med_8s` (en) | 8.0 s | 1078.5 ms | 1071.8 / 1076.2 ms | 0.134 | 40261.6 ms | 5.033 | 0.0500 |
-| `long_20s` (mixed) | 20.0 s | 2439.0 ms | 2455.8 / 2472.9 ms | 0.123 | 84420.0 ms | 4.221 | 0.0278 |
+| `short_2s` (zh) | 2.0 s | 52.9 ms | 49.4 / 49.9 ms | 0.025 | 4740.4 ms | 2.370 | 0.0000 |
+| `med_8s` (en) | 8.0 s | 233.1 ms | 232.2 / 233.8 ms | 0.029 | 15215.5 ms | 1.902 | 0.0500 |
+| `long_20s` (mixed) | 20.0 s | 425.6 ms | 423.6 / 424.3 ms | 0.021 | 34437.8 ms | 1.722 | 0.0278 |
 
-Weighted WER across the three cases is **0.0323** on both GPU and CPU. The
-2 s bucket meets the 250 ms TTFS target; the 8 s and 20 s buckets exceed
-500 ms because v0 performs cold full-context decode at utterance commit (one
-token per decode stage). The Moonshine bring-up baseline was not re-measured
-in this run.
+Weighted WER across the three cases is **0.0323** on both GPU and CPU; the
+warm transcripts are unchanged from the pre-optimization baseline. All three
+buckets meet the W7900 ≤ 250 ms p50 TTFS / ≤ 500 ms p95 target under the 204 W
+cap (20 s p95 is 424.3 ms); v0 still performs cold full-context decode at
+utterance commit. The Moonshine bring-up baseline was not re-measured.
 
 GPU serving ran with
 `loom-serve --device=amdgpu://1 --pool_backing=elastic --memory_bytes=8gib
 --workers=8 --model=model.json --preset=default`; parameter reservation is
-`4,076,109,824` B (3.80 GiB), peak pool commitment is `4,478,763,008` B
-(4.17 GiB), workspace commitment is `278,802,432` B (266 MiB), and
-registration/JIT is ~0.7 s from a warm page cache. CPU serving ran with
+`4,076,109,824` B (3.80 GiB), peak pool commitment is `4,747,198,464` B
+(4.42 GiB), workspace commitment is `488,239,104` B (466 MiB; includes the
+`conv2`/`conv3` im2col patch buffer), and registration/JIT is ~0.9 s from a
+warm page cache. CPU serving ran with
 `loom-serve --device=task --pool_backing=fixed --workers=8 --model=model.json
---preset=cpu`; it is correctness/reference-oriented and roughly 4.2–5.0×
+--preset=cpu`; it is correctness/reference-oriented and now ~1.7–2.4×
 real-time on this host.
+
+The principal changes in the optimization pass are a wave32 BF16 `v_wmma`
+16x16x16 matrix-core path for prefill projections and conv2/conv3 GEMMs
+(im2col + tiled projection) with a portable scalar fallback, a vectorized
+single-token GEMV path for decode linear projections and `lm_head`, vectorized
+LayerNorm/RMSNorm, a two-stage parallel vocabulary argmax, and block-partial
+flash decoding for single-token attention. The matrix/flash paths select on
+the validated AMDGPU target and are transparently replaced by portable
+fallbacks on CPU and Vulkan.
 
 ### Isolated kernel benchmarks
 
 Idle-GPU `dispatch_complete` numbers from `test/run_loom_bench.py
---measure=dispatch_complete --batch-size=32 --max-batches=50` (10 compiled
-batches, 32 dispatches/batch, median of the per-operation host completion
-time; all correctness checks passed, 100% occupancy, 0 spills):
+--measure=dispatch_complete --batch-size=32 --max-batches=50` (median of the
+per-operation host completion time; all correctness checks passed, 0 spills):
 
-| Kernel | Workload | p50 | p90 | VGPR / SGPR | Code |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `qwen_asr_fbank_power` | 3000 frames / 30 s | 2480.5 µs | 2490.8 µs | 11 / 29 | 796 B |
-| `qwen_asr_enc_layernorm` | 390 tokens × 1024 | 15.2 µs | 15.9 µs | 10 / 16 | 820 B |
-| `qwen_asr_enc_fc1` | 390 tokens, 1024→4096 | 1800.7 µs | 1803.4 µs | 25 / 36 | 4388 B |
-| `qwen_asr_enc_attn_weights` | 390 tokens, 16 heads, window 104 | 246.3 µs | 256.3 µs | 11 / 22 | 1084 B |
-| `qwen_asr_dec_rmsnorm` | 408 tokens × 2048 | 23.2 µs | 24.3 µs | 10 / 14 | 616 B |
-| `qwen_asr_dec_q` | 408 tokens, 2048→2048 | 1598.4 µs | 1599.7 µs | 27 / 34 | 2012 B |
-| `qwen_asr_dec_gate` | 408 tokens, 2048→6144 | 4914.5 µs | 5068.7 µs | 27 / 36 | 2096 B |
-| `qwen_asr_dec_down` | 408 tokens, 6144→2048 + residual | 5259.7 µs | 5728.5 µs | 27 / 36 | 2944 B |
+| Kernel | Workload | p50 | p90 | VGPR / SGPR | Code | Occupancy |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `qwen_asr_fbank_power` | 3000 frames / 30 s | 2484.1 µs | 2488.4 µs | 11 / 29 | 796 B | 100% |
+| `qwen_asr_enc_layernorm` | 390 tokens × 1024 | 4.5 µs | 6.5 µs | 32 / 30 | 1804 B | 100% |
+| `qwen_asr_enc_fc1` | 390 tokens, 1024→4096 | 164.8 µs | 166.4 µs | 72 / 36 | 9388 B | 75% |
+| `qwen_asr_enc_attn_weights` | 390 tokens, 16 heads, window 104 | 229.6 µs | 235.0 µs | 11 / 22 | 1084 B | 100% |
+| `qwen_asr_dec_rmsnorm` | 408 tokens × 2048 | 6.1 µs | 6.1 µs | 38 / 28 | 1584 B | 100% |
+| `qwen_asr_dec_q` | 408 tokens, 2048→2048 | 192.4 µs | 193.3 µs | 72 / 34 | 5044 B | 75% |
+| `qwen_asr_dec_gate` | 408 tokens, 2048→6144 | 400.3 µs | 415.0 µs | 72 / 36 | 5116 B | 75% |
+| `qwen_asr_dec_down` | 408 tokens, 6144→2048 + residual | 526.4 µs | 530.9 µs | 72 / 38 | 6560 B | 75% |
+| `qwen_asr_dec_q` | 1 token (decode GEMV) | 6.5 µs | 7.0 µs | 72 / 34 | 5044 B | 75% |
+| `qwen_asr_dec_gate` | 1 token (decode GEMV) | 14.3 µs | 16.0 µs | 72 / 36 | 5116 B | 75% |
+| `qwen_asr_dec_down` | 1 token (decode GEMV) | 15.1 µs | 16.1 µs | 72 / 38 | 6560 B | 75% |
+| `qwen_asr_dec_lm_head` | 1 token, vocab 151936×2048 | 871.9 µs | 880.3 µs | 72 / 36 | 5172 B | 75% |
+| `qwen_asr_conv2` (im2col+GEMM) | 8 chunks, conv2d 480ch 3×3 | 954.9 µs | 964.7 µs | 11/12 + 56/38 | 460 + 3280 B | 100% |
+| `qwen_asr_conv3` (im2col+GEMM) | 8 chunks, conv2d 480ch 3×3 | 252.2 µs | 261.6 µs | 11/14 + 56/38 | 476 + 3280 B | 100% |
 
-These are single-dispatch microbenchmarks, not serving numbers. Full compile
-reports, per-request server timings, and validation evidence are in
+These are single-dispatch microbenchmarks, not serving numbers (small decode
+GEMV weights are cache-resident in the repeated-dispatch benchmark; serving
+reads per-layer weights from HBM). Full compile reports, per-request server
+timings, and validation evidence are in
 [`docs/porting-notes.md`](docs/porting-notes.md).
 
 ### Vulkan (RADV) comparison
 
 The same model card, programs, and kernels also run on Vulkan via system
 RADV (`AMD Radeon Pro W7900 (RADV NAVI31)`, Mesa 26.3.2, Vulkan 1.4.363,
-device URI above), with **no source changes or repairs**. Smoke (including
-the prompt tokenizer oracle and transcript checks) and boundary (including
-30 s max length and disconnect recovery) pass on Vulkan. Serving latency
-(`test/bench_asr.py`, fixed backing, same fixtures and warm repeats 5):
+device URI above), with no source changes. The wave32 WMMA and flash-decode
+providers are selected only for the validated AMDGPU target; Vulkan uses the
+portable fallbacks (vectorized single-token GEMV/norm kernels remain
+available). Smoke passes on Vulkan after the optimization pass. Serving
+latency (`test/bench_asr.py`, fixed backing, same fixtures and warm repeats
+5):
 
-| Case | Native AMDGPU warm p50 | Vulkan warm p50 | Delta | WER |
+| Case | Native AMDGPU warm p50 | Vulkan warm p50 | Vulkan / native | WER |
 | --- | ---: | ---: | ---: | ---: |
-| `short_2s` (zh) | 214.9 ms | 228.2 ms | +6.2% | 0.0000 |
-| `med_8s` (en) | 1071.8 ms | 1116.3 ms | +4.1% | 0.0500 |
-| `long_20s` (mixed) | 2455.8 ms | 2501.3 ms | +1.8% | 0.0278 |
+| `short_2s` (zh) | 49.4 ms | 152.2 ms | 3.08× | 0.0000 |
+| `med_8s` (en) | 232.2 ms | 648.8 ms | 2.79× | 0.0500 |
+| `long_20s` (mixed) | 423.6 ms | 1481.4 ms | 3.50× | 0.0278 |
 
-Isolated `dispatch_complete` kernels show a mixed picture: the 30 s
-`fbank_power` kernel is ~21% **faster** on Vulkan (1957 vs 2480 µs p50),
-while the portable BF16 linear/norm/attention kernels are ~30–62% slower
-(e.g. `enc_fc1` 2918 vs 1801 µs, `dec_q` 2339 vs 1598 µs, `dec_gate`
-6929 vs 4915 µs, `dec_down` 6833 vs 5260 µs; `dec_rmsnorm` 69 vs 23 µs).
-The end-to-end gap is much smaller than the isolated prefill kernels because
-decode stages run single-token shapes where dispatch overhead dominates.
+Vulkan still improved over its pre-optimization numbers (228.2 → 152.2 ms,
+1116.3 → 648.8 ms, 2501.3 → 1481.4 ms; -33% to -42%) thanks to vectorized
+GEMV/norms and faster single-token attention, but it is 2.8–3.5× slower than
+the optimized native AMDGPU path because the WMMA prefill/conv and
+flash-decode paths are AMDGPU-targeted. Fixed Vulkan pool reserved/committed
+storage is `4,899,787,344` B with `704,643,072` B workspace committed.
 Offline compilation with the bare `spirv:vulkan1.3+bda` profile rejects
 `workgroup.reduce`/`workgroup.size`; `loom-serve --device=vulkan` selects the
 device profile automatically, while offline tools need
@@ -275,6 +296,8 @@ single warm repeat per bucket. Numbers are from the specific host and 204 W
 GPU cap above; expect different absolute latencies on other hardware. The
 Vulkan result is experimental (RADV/W7900 only); the validated production
 targets remain native AMDGPU (`amdgpu://1`) and CPU (`--device=task`).
+Small decode GEMV microbenchmarks reflect cache-resident weights, while
+serving measures HBM traffic.
 
 ## Known limits
 
@@ -286,8 +309,9 @@ targets remain native AMDGPU (`amdgpu://1`) and CPU (`--device=task`).
 - Numerical differences at BF16 near-ties can change punctuation or a
   leading filler word relative to a float32 PyTorch run (e.g. `Uh huh` vs
   `Hmm`); `docs/porting-notes.md` records the reference comparisons.
-- CPU execution is scalar/portable and correctness-oriented (about 5x
-  real-time on the dev host); the W7900 is the low-latency target.
+- CPU execution uses portable fallbacks and remains correctness-oriented
+  (about 1.7–2.4x real-time on the dev host after vectorization); the W7900
+  is the low-latency target.
 
 ## Attribution and license
 

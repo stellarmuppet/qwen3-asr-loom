@@ -114,21 +114,21 @@ void qwen_asr_posemb(loom::type::buffer<BFloat> posemb) {
 }
 
 static loom::kernel::configuration config_fbank_power(Index valid_frames) {
-  return portable_grid(valid_frames * Index{kFftBins});
+  QWEN_ASR_LAUNCH_1024();
 }
 
-[[loom::kernel(config_fbank_power), loom::symbol("qwen_asr_fbank_power")]]
-void qwen_asr_fbank_power(loom::type::buffer<const float> pcm_source,
-                          loom::type::buffer<const float> tables,
-                          loom::type::buffer<float> power,
-                          int sample_count, int valid_frames_i32) {
+[[loom::inline]] void fbank_power_body(
+    loom::type::buffer<const float> pcm_source,
+    loom::type::buffer<const float> tables,
+    loom::type::buffer<float> power,
+    int sample_count, int valid_frames_i32, Offset pcm_offset) {
   Index valid_frames = loom::index::cast(valid_frames_i32);
   Index sample_index = loom::index::cast(sample_count);
   loom::assume(loom::predicate::range(valid_frames, 50, kMaxFrames));
   loom::assume(loom::predicate::range(sample_index, 1, kMaxSamples));
   Index w = loom::index::max(sample_index, Index{8000});
   auto pcm = loom::buffer::view<loom::type::dynamic>(
-      pcm_source, loom::type::indices{sample_index});
+      pcm_source, pcm_offset, loom::type::indices{sample_index});
   auto tv = loom::buffer::view<kTablesFloats>(
       loom::buffer::cast<const float>(tables), {});
   auto pv = loom::buffer::view<loom::type::dynamic, kFftBins>(
@@ -179,29 +179,46 @@ void qwen_asr_fbank_power(loom::type::buffer<const float> pcm_source,
   }
 }
 
-static loom::kernel::configuration config_fbank_mel(Index valid_frames) {
-  unsigned wg = loom::target::subgroup::size();
-  unsigned groups =
-      static_cast<unsigned>(static_cast<long long>(valid_frames));
-  if (groups < 1u) {
-    groups = 1u;
-  }
-  return {{groups, 1u, 1u}, {wg, 1u, 1u}};
+[[loom::kernel(config_fbank_power), loom::symbol("qwen_asr_fbank_power")]]
+void qwen_asr_fbank_power(loom::type::buffer<const float> pcm_source,
+                          loom::type::buffer<const float> tables,
+                          loom::type::buffer<float> power,
+                          int sample_count, int valid_frames_i32,
+                          Offset pcm_offset) {
+  fbank_power_body(pcm_source, tables, power, sample_count,
+                   valid_frames_i32, pcm_offset);
 }
 
-[[loom::kernel(config_fbank_mel), loom::symbol("qwen_asr_fbank_mel")]]
-void qwen_asr_fbank_mel(loom::type::buffer<const float> tables,
+static loom::kernel::configuration config_cmd_fbank_power() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_fbank_power),
+  loom::symbol("qwen_asr_cmd_fbank_power")]]
+void qwen_asr_cmd_fbank_power(loom::type::buffer<unsigned char> work,
+                              loom::type::buffer<const float> tables,
+                              loom::type::buffer<float> power) {
+  int valid_frames_i32 = work_word(work, kWorkValidFrames);
+  int sample_count = work_word(work, kWorkSampleCount);
+  fbank_power_body(loom::buffer::cast<const float>(work), tables, power,
+                   sample_count, valid_frames_i32,
+                   Offset{static_cast<unsigned long long>(kWorkPcmOffset)});
+}
+
+static loom::kernel::configuration config_fbank_mel(Index valid_frames) {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::inline]] void fbank_mel_body(
+                        loom::type::buffer<const float> tables,
                         loom::type::buffer<const float> power,
                         loom::type::buffer<float> mel_spec,
                         loom::type::buffer<float> frame_max,
                         int valid_frames_i32) {
   Index valid_frames = loom::index::cast(valid_frames_i32);
   loom::assume(loom::predicate::range(valid_frames, 50, kMaxFrames));
-  Index frame = static_cast<Index>(loom::kernel::workgroup::id.x);
-  if (frame >= valid_frames) {
-    return;
-  }
-  loom::assume(loom::predicate::lt(frame, valid_frames));
+  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
   auto tv = loom::buffer::view<kTablesFloats>(
@@ -213,25 +230,52 @@ void qwen_asr_fbank_mel(loom::type::buffer<const float> tables,
       mel_spec, loom::type::indices{valid_frames});
   auto fmv = loom::buffer::view<loom::type::dynamic>(
       frame_max, loom::type::indices{valid_frames});
-  float local_max = 0.0f;
-  for (Index m = lane; m < Index{kMelBins}; m = m + lanes) {
-    loom::assume(loom::predicate::range(m, 0, kMelBins - 1));
-    float acc = 0.0f;
-    for (Index k = Index{0}; k < Index{kFftBins}; k = k + Index{1}) {
-      loom::assume(loom::predicate::range(k, 0, kFftBins - 1));
-      Index f_index = Index{kFilterOffsetFloats} + m * Index{kFftBins} + k;
-      loom::assume(loom::predicate::range(f_index, 0, kTablesFloats - 1));
-      float filter = loom::view::load(tv, f_index);
-      float mag = loom::view::load(pv, frame, k);
-      acc = acc + filter * mag;
+  for (Index frame = task; frame < valid_frames; frame = frame + task_stride) {
+    loom::assume(loom::predicate::lt(frame, valid_frames));
+    float local_max = 0.0f;
+    for (Index m = lane; m < Index{kMelBins}; m = m + lanes) {
+      loom::assume(loom::predicate::range(m, 0, kMelBins - 1));
+      float acc = 0.0f;
+      for (Index k = Index{0}; k < Index{kFftBins}; k = k + Index{1}) {
+        loom::assume(loom::predicate::range(k, 0, kFftBins - 1));
+        Index f_index = Index{kFilterOffsetFloats} + m * Index{kFftBins} + k;
+        loom::assume(loom::predicate::range(f_index, 0, kTablesFloats - 1));
+        float filter = loom::view::load(tv, f_index);
+        float mag = loom::view::load(pv, frame, k);
+        acc = acc + filter * mag;
+      }
+      loom::view::store(acc, mv, frame, m);
+      local_max = acc > local_max ? acc : local_max;
     }
-    loom::view::store(acc, mv, frame, m);
-    local_max = acc > local_max ? acc : local_max;
+    float frame_peak = loom::kernel::workgroup::reduce::maxnumf(local_max);
+    if (lane == Index{0}) {
+      loom::view::store(frame_peak, fmv, frame);
+    }
   }
-  float frame_peak = loom::kernel::workgroup::reduce::maxnumf(local_max);
-  if (lane == Index{0}) {
-    loom::view::store(frame_peak, fmv, frame);
-  }
+}
+
+[[loom::kernel(config_fbank_mel), loom::symbol("qwen_asr_fbank_mel")]]
+void qwen_asr_fbank_mel(loom::type::buffer<const float> tables,
+                        loom::type::buffer<const float> power,
+                        loom::type::buffer<float> mel_spec,
+                        loom::type::buffer<float> frame_max,
+                        int valid_frames_i32) {
+  fbank_mel_body(tables, power, mel_spec, frame_max, valid_frames_i32);
+}
+
+static loom::kernel::configuration config_cmd_fbank_mel() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_fbank_mel),
+  loom::symbol("qwen_asr_cmd_fbank_mel")]]
+void qwen_asr_cmd_fbank_mel(loom::type::buffer<unsigned char> work,
+                            loom::type::buffer<const float> tables,
+                            loom::type::buffer<const float> power,
+                            loom::type::buffer<float> mel_spec,
+                            loom::type::buffer<float> frame_max) {
+  int valid_frames_i32 = work_word(work, kWorkValidFrames);
+  fbank_mel_body(tables, power, mel_spec, frame_max, valid_frames_i32);
 }
 
 static loom::kernel::configuration config_fbank_global() {
@@ -239,8 +283,8 @@ static loom::kernel::configuration config_fbank_global() {
   return {{1u, 1u, 1u}, {wg, 1u, 1u}};
 }
 
-[[loom::kernel(config_fbank_global), loom::symbol("qwen_asr_fbank_global")]]
-void qwen_asr_fbank_global(loom::type::buffer<const float> frame_max,
+[[loom::inline]] void fbank_global_body(
+                           loom::type::buffer<const float> frame_max,
                            loom::type::buffer<float> stats_out,
                            int valid_frames_i32) {
   Index valid_frames = loom::index::cast(valid_frames_i32);
@@ -265,17 +309,33 @@ void qwen_asr_fbank_global(loom::type::buffer<const float> frame_max,
   }
 }
 
-static loom::kernel::configuration config_fbank_finalize(Index padded_frames) {
-  unsigned wg = loom::target::subgroup::size();
-  unsigned groups = static_cast<unsigned>(static_cast<long long>(padded_frames));
-  if (groups < 1u) {
-    groups = 1u;
-  }
-  return {{groups, 1u, 1u}, {wg, 1u, 1u}};
+[[loom::kernel(config_fbank_global),
+  loom::symbol("qwen_asr_fbank_global")]]
+void qwen_asr_fbank_global(loom::type::buffer<const float> frame_max,
+                           loom::type::buffer<float> stats_out,
+                           int valid_frames_i32) {
+  fbank_global_body(frame_max, stats_out, valid_frames_i32);
 }
 
-[[loom::kernel(config_fbank_finalize), loom::symbol("qwen_asr_fbank_finalize")]]
-void qwen_asr_fbank_finalize(loom::type::buffer<const float> mel_spec,
+static loom::kernel::configuration config_cmd_fbank_global() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_fbank_global),
+  loom::symbol("qwen_asr_cmd_fbank_global")]]
+void qwen_asr_cmd_fbank_global(loom::type::buffer<unsigned char> work,
+                               loom::type::buffer<const float> frame_max,
+                               loom::type::buffer<float> stats_out) {
+  int valid_frames_i32 = work_word(work, kWorkValidFrames);
+  fbank_global_body(frame_max, stats_out, valid_frames_i32);
+}
+
+static loom::kernel::configuration config_fbank_finalize(Index padded_frames) {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::inline]] void fbank_finalize_body(
+                             loom::type::buffer<const float> mel_spec,
                              loom::type::buffer<const float> stats_in,
                              loom::type::buffer<float> out,
                              int valid_frames_i32, int padded_frames_i32) {
@@ -290,40 +350,66 @@ void qwen_asr_fbank_finalize(loom::type::buffer<const float> mel_spec,
       loom::type::indices{valid_frames});
   auto ov = loom::buffer::view<loom::type::dynamic, kMelBins>(
       out, loom::type::indices{padded_frames});
-  Index frame = static_cast<Index>(loom::kernel::workgroup::id.x);
-  if (frame >= padded_frames) {
-    return;
-  }
-  loom::assume(loom::predicate::lt(frame, padded_frames));
+  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  bool valid = frame < valid_frames;
   float floor_log = max_log - 8.0f;
-  for (Index m = lane; m < Index{kMelBins}; m = m + lanes) {
-    loom::assume(loom::predicate::range(m, 0, kMelBins - 1));
-    float y = 0.0f;
-    if (valid) {
-      loom::assume(loom::predicate::lt(frame, valid_frames));
-      float v = loom::view::load(mv, frame, m);
-      float clamped = v > 1.0e-10f ? v : 1.0e-10f;
-      float l =
-          loom::scalar::approximate::logf(clamped) * 0.4342944819032518f;
-      if (l < floor_log) {
-        l = floor_log;
+  for (Index frame = task; frame < padded_frames; frame = frame + task_stride) {
+    loom::assume(loom::predicate::lt(frame, padded_frames));
+    bool valid = frame < valid_frames;
+    for (Index m = lane; m < Index{kMelBins}; m = m + lanes) {
+      loom::assume(loom::predicate::range(m, 0, kMelBins - 1));
+      float y = 0.0f;
+      if (valid) {
+        loom::assume(loom::predicate::lt(frame, valid_frames));
+        float v = loom::view::load(mv, frame, m);
+        float clamped = v > 1.0e-10f ? v : 1.0e-10f;
+        float l =
+            loom::scalar::approximate::logf(clamped) * 0.4342944819032518f;
+        if (l < floor_log) {
+          l = floor_log;
+        }
+        y = (l + 4.0f) * 0.25f;
       }
-      y = (l + 4.0f) * 0.25f;
+      loom::view::store(y, ov, frame, m);
     }
-    loom::view::store(y, ov, frame, m);
   }
+}
+
+[[loom::kernel(config_fbank_finalize),
+  loom::symbol("qwen_asr_fbank_finalize")]]
+void qwen_asr_fbank_finalize(loom::type::buffer<const float> mel_spec,
+                             loom::type::buffer<const float> stats_in,
+                             loom::type::buffer<float> out,
+                             int valid_frames_i32, int padded_frames_i32) {
+  fbank_finalize_body(mel_spec, stats_in, out, valid_frames_i32,
+                      padded_frames_i32);
+}
+
+static loom::kernel::configuration config_cmd_fbank_finalize() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_fbank_finalize),
+  loom::symbol("qwen_asr_cmd_fbank_finalize")]]
+void qwen_asr_cmd_fbank_finalize(loom::type::buffer<unsigned char> work,
+                                 loom::type::buffer<const float> mel_spec,
+                                 loom::type::buffer<const float> stats_in,
+                                 loom::type::buffer<float> out) {
+  int valid_frames_i32 = work_word(work, kWorkValidFrames);
+  int padded_frames_i32 = work_word(work, kWorkPaddedFrames);
+  fbank_finalize_body(mel_spec, stats_in, out, valid_frames_i32,
+                      padded_frames_i32);
 }
 
 // Cast F32 elements to BF16. `count` is the live element count.
 static loom::kernel::configuration config_cast(Index count) {
-  return portable_grid(count);
+  QWEN_ASR_LAUNCH_1024();
 }
 
-[[loom::kernel(config_cast), loom::symbol("qwen_asr_cast_bf16")]]
-void qwen_asr_cast_bf16(loom::type::buffer<const float> input,
+[[loom::inline]] void cast_bf16_body(
+                        loom::type::buffer<const float> input,
                         loom::type::buffer<BFloat> output,
                         Index count) {
   loom::assume(loom::predicate::range(count, 1, 1048576));
@@ -341,22 +427,42 @@ void qwen_asr_cast_bf16(loom::type::buffer<const float> input,
   }
 }
 
+[[loom::kernel(config_cast), loom::symbol("qwen_asr_cast_bf16")]]
+void qwen_asr_cast_bf16(loom::type::buffer<const float> input,
+                        loom::type::buffer<BFloat> output,
+                        Index count) {
+  cast_bf16_body(input, output, count);
+}
+
+static loom::kernel::configuration config_cmd_cast() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_cast), loom::symbol("qwen_asr_cmd_cast_bf16")]]
+void qwen_asr_cmd_cast_bf16(loom::type::buffer<unsigned char> work,
+                            loom::type::buffer<const float> input,
+                            loom::type::buffer<BFloat> output) {
+  int padded_frames_i32 = work_word(work, kWorkPaddedFrames);
+  Index padded_frames = loom::index::cast(padded_frames_i32);
+  Index count = padded_frames * Index{kMelBins};
+  cast_bf16_body(input, output, count);
+}
+
 // --- Convolutional downsampling -----------------------------------------
 
 template <loom::type::size_type CoutN, loom::type::size_type HoutN>
 static loom::kernel::configuration config_conv(Index chunks) {
-  return portable_task_grid(chunks * Index{static_cast<long long>(CoutN)} *
-                           Index{static_cast<long long>(HoutN)});
+  QWEN_ASR_LAUNCH_1024();
 }
 
 // First conv reads mel in [padded_frames, 128] time-major layout; output is
 // stored in [chunk, C, H, W] chunk-major layout consumed by conv2/conv3.
 static loom::kernel::configuration config_conv1(Index chunks) {
-  return portable_task_grid(chunks * Index{kConvHidden} * Index{64});
+  QWEN_ASR_LAUNCH_1024();
 }
 
-[[loom::kernel(config_conv1), loom::symbol("qwen_asr_conv1")]]
-void qwen_asr_conv1(loom::type::buffer<const BFloat> mel,
+[[loom::inline]] void conv1_body(
+                    loom::type::buffer<const BFloat> mel,
                     loom::type::buffer<const BFloat> weight,
                     loom::type::buffer<const BFloat> bias,
                     loom::type::buffer<BFloat> output,
@@ -369,41 +475,67 @@ void qwen_asr_conv1(loom::type::buffer<const BFloat> mel,
   auto bv = loom::buffer::view<kConvHidden>(bias, {});
   auto ov = loom::buffer::view<loom::type::dynamic, kConvHidden, 64, 50>(
       output, loom::type::indices{chunks});
-  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
   Index total = chunks * Index{kConvHidden} * Index{64};
-  loom::assume(loom::predicate::lt(task, total));
-  Index ho = task % Index{64};
-  Index co = (task / Index{64}) % Index{kConvHidden};
-  Index chunk = task / (Index{64} * Index{kConvHidden});
-  loom::assume(loom::predicate::range(ho, 0, 63));
-  loom::assume(loom::predicate::range(co, 0, kConvHidden - 1));
-  loom::assume(loom::predicate::lt(chunk, chunks));
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  float bias_value = static_cast<float>(loom::view::load(bv, co));
-  for (Index wo = lane; wo < Index{50}; wo = wo + lanes) {
-    loom::assume(loom::predicate::range(wo, 0, 49));
-    float acc = 0.0f;
-    for (Index kh = Index{0}; kh < Index{3}; kh = kh + Index{1}) {
-      Index ih = ho * Index{2} + kh - Index{1};
-      if (ih >= Index{0} && ih < Index{128}) {
-        loom::assume(loom::predicate::range(ih, 0, 127));
-        for (Index kw = Index{0}; kw < Index{3}; kw = kw + Index{1}) {
-          Index iw = wo * Index{2} + kw - Index{1};
-          if (iw >= Index{0} && iw < Index{100}) {
-            loom::assume(loom::predicate::range(iw, 0, 99));
-            Index time_index = chunk * Index{kChunkFrames} + iw;
-            loom::assume(loom::predicate::lt(time_index, frames));
-            float sample = static_cast<float>(loom::view::load(melv, time_index, ih));
-            float w = static_cast<float>(loom::view::load(wv, co, Index{0}, kh, kw));
-            acc = acc + sample * w;
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index ho = task % Index{64};
+    Index co = (task / Index{64}) % Index{kConvHidden};
+    Index chunk = task / (Index{64} * Index{kConvHidden});
+    loom::assume(loom::predicate::range(ho, 0, 63));
+    loom::assume(loom::predicate::range(co, 0, kConvHidden - 1));
+    loom::assume(loom::predicate::lt(chunk, chunks));
+    float bias_value = static_cast<float>(loom::view::load(bv, co));
+    for (Index wo = lane; wo < Index{50}; wo = wo + lanes) {
+      loom::assume(loom::predicate::range(wo, 0, 49));
+      float acc = 0.0f;
+      for (Index kh = Index{0}; kh < Index{3}; kh = kh + Index{1}) {
+        Index ih = ho * Index{2} + kh - Index{1};
+        if (ih >= Index{0} && ih < Index{128}) {
+          loom::assume(loom::predicate::range(ih, 0, 127));
+          for (Index kw = Index{0}; kw < Index{3}; kw = kw + Index{1}) {
+            Index iw = wo * Index{2} + kw - Index{1};
+            if (iw >= Index{0} && iw < Index{100}) {
+              loom::assume(loom::predicate::range(iw, 0, 99));
+              Index time_index = chunk * Index{kChunkFrames} + iw;
+              loom::assume(loom::predicate::lt(time_index, frames));
+              float sample = static_cast<float>(loom::view::load(melv, time_index, ih));
+              float w = static_cast<float>(loom::view::load(wv, co, Index{0}, kh, kw));
+              acc = acc + sample * w;
+            }
           }
         }
       }
+      float y = bf16_gelu(acc + bias_value);
+      loom::view::store(static_cast<BFloat>(y), ov, chunk, co, ho, wo);
     }
-    float y = bf16_gelu(acc + bias_value);
-    loom::view::store(static_cast<BFloat>(y), ov, chunk, co, ho, wo);
   }
+}
+
+[[loom::kernel(config_conv1), loom::symbol("qwen_asr_conv1")]]
+void qwen_asr_conv1(loom::type::buffer<const BFloat> mel,
+                    loom::type::buffer<const BFloat> weight,
+                    loom::type::buffer<const BFloat> bias,
+                    loom::type::buffer<BFloat> output,
+                    Index chunks) {
+  conv1_body(mel, weight, bias, output, chunks);
+}
+
+static loom::kernel::configuration config_cmd_conv() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_conv), loom::symbol("qwen_asr_cmd_conv1")]]
+void qwen_asr_cmd_conv1(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> mel,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<BFloat> output) {
+  int chunks_i32 = work_word(work, kWorkChunks);
+  conv1_body(mel, weight, bias, output, loom::index::cast(chunks_i32));
 }
 
 template <loom::type::size_type CinN, loom::type::size_type CoutN,
@@ -436,43 +568,46 @@ template <loom::type::size_type CinN, loom::type::size_type CoutN,
   auto bv = loom::buffer::view<CoutN>(bias, {});
   auto ov = loom::buffer::view<loom::type::dynamic, CoutN, kHoutN, kWoutN>(
       output, loom::type::indices{chunks});
-  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
   Index total = chunks * kCout * kHout;
-  loom::assume(loom::predicate::lt(task, total));
-  Index ho = task % kHout;
-  Index co = (task / kHout) % kCout;
-  Index chunk = task / (kHout * kCout);
-  loom::assume(loom::predicate::range(ho, 0, kHoutMax));
-  loom::assume(loom::predicate::range(co, 0, kCoutMax));
-  loom::assume(loom::predicate::lt(chunk, chunks));
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  float bias_value = static_cast<float>(loom::view::load(bv, co));
-  for (Index wo = lane; wo < kWout; wo = wo + lanes) {
-    loom::assume(loom::predicate::range(wo, 0, kWoutMax));
-    float acc = 0.0f;
-    for (Index ci = Index{0}; ci < kCin; ci = ci + Index{1}) {
-      loom::assume(loom::predicate::range(ci, 0, kCinMax));
-      for (Index kh = Index{0}; kh < Index{3}; kh = kh + Index{1}) {
-        Index ih = ho * Index{2} + kh - Index{1};
-        if (ih >= Index{0} && ih < kH) {
-          loom::assume(loom::predicate::range(ih, 0, kHMax));
-          for (Index kw = Index{0}; kw < Index{3}; kw = kw + Index{1}) {
-            Index iw = wo * Index{2} + kw - Index{1};
-            if (iw >= Index{0} && iw < kW) {
-              loom::assume(loom::predicate::range(iw, 0, kWMax));
-              float sample = static_cast<float>(
-                  loom::view::load(iv, chunk, ci, ih, iw));
-              float w = static_cast<float>(
-                  loom::view::load(wv, co, ci, kh, kw));
-              acc = acc + sample * w;
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index ho = task % kHout;
+    Index co = (task / kHout) % kCout;
+    Index chunk = task / (kHout * kCout);
+    loom::assume(loom::predicate::range(ho, 0, kHoutMax));
+    loom::assume(loom::predicate::range(co, 0, kCoutMax));
+    loom::assume(loom::predicate::lt(chunk, chunks));
+    float bias_value = static_cast<float>(loom::view::load(bv, co));
+    for (Index wo = lane; wo < kWout; wo = wo + lanes) {
+      loom::assume(loom::predicate::range(wo, 0, kWoutMax));
+      float acc = 0.0f;
+      for (Index ci = Index{0}; ci < kCin; ci = ci + Index{1}) {
+        loom::assume(loom::predicate::range(ci, 0, kCinMax));
+        for (Index kh = Index{0}; kh < Index{3}; kh = kh + Index{1}) {
+          Index ih = ho * Index{2} + kh - Index{1};
+          if (ih >= Index{0} && ih < kH) {
+            loom::assume(loom::predicate::range(ih, 0, kHMax));
+            for (Index kw = Index{0}; kw < Index{3}; kw = kw + Index{1}) {
+              Index iw = wo * Index{2} + kw - Index{1};
+              if (iw >= Index{0} && iw < kW) {
+                loom::assume(loom::predicate::range(iw, 0, kWMax));
+                float sample = static_cast<float>(
+                    loom::view::load(iv, chunk, ci, ih, iw));
+                float w = static_cast<float>(
+                    loom::view::load(wv, co, ci, kh, kw));
+                acc = acc + sample * w;
+              }
             }
           }
         }
       }
+      float y = bf16_gelu(acc + bias_value);
+      loom::view::store(static_cast<BFloat>(y), ov, chunk, co, ho, wo);
     }
-    float y = bf16_gelu(acc + bias_value);
-    loom::view::store(static_cast<BFloat>(y), ov, chunk, co, ho, wo);
   }
 }
 
@@ -498,17 +633,34 @@ void qwen_asr_conv3(loom::type::buffer<const BFloat> input,
                                                 chunks);
 }
 
-static loom::kernel::configuration config_pack_conv3(Index tokens) {
-  unsigned wg = loom::target::subgroup::size();
-  unsigned groups = static_cast<unsigned>(static_cast<long long>(tokens));
-  if (groups < 1u) {
-    groups = 1u;
-  }
-  return {{groups, 1u, 1u}, {wg, 1u, 1u}};
+[[loom::kernel(config_cmd_conv), loom::symbol("qwen_asr_cmd_conv2")]]
+void qwen_asr_cmd_conv2(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> input,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<BFloat> output) {
+  int chunks_i32 = work_word(work, kWorkChunks);
+  conv2d_body<kConvHidden, kConvHidden, 64, 50>(
+      input, weight, bias, output, loom::index::cast(chunks_i32));
 }
 
-[[loom::kernel(config_pack_conv3), loom::symbol("qwen_asr_conv3_pack")]]
-void qwen_asr_conv3_pack(loom::type::buffer<const BFloat> conv3,
+[[loom::kernel(config_cmd_conv), loom::symbol("qwen_asr_cmd_conv3")]]
+void qwen_asr_cmd_conv3(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> input,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<BFloat> output) {
+  int chunks_i32 = work_word(work, kWorkChunks);
+  conv2d_body<kConvHidden, kConvHidden, 32, 25>(
+      input, weight, bias, output, loom::index::cast(chunks_i32));
+}
+
+static loom::kernel::configuration config_pack_conv3(Index tokens) {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::inline]] void conv3_pack_body(
+                         loom::type::buffer<const BFloat> conv3,
                          loom::type::buffer<BFloat> packed,
                          Index chunks, Index tokens) {
   loom::assume(loom::predicate::range(chunks, 1, kMaxChunks));
@@ -517,26 +669,43 @@ void qwen_asr_conv3_pack(loom::type::buffer<const BFloat> conv3,
       loom::buffer::cast<const BFloat>(conv3), loom::type::indices{chunks});
   auto ov = loom::buffer::view<loom::type::dynamic, 7680>(
       packed, loom::type::indices{tokens});
-  Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
-  if (token >= tokens) {
-    return;
-  }
-  loom::assume(loom::predicate::lt(token, tokens));
-  Index chunk = token / Index{kTokensPerChunk};
-  Index time = token - chunk * Index{kTokensPerChunk};
-  loom::assume(loom::predicate::lt(chunk, chunks));
-  loom::assume(loom::predicate::range(time, 0, 12));
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  for (Index k = lane; k < Index{7680}; k = k + lanes) {
-    loom::assume(loom::predicate::range(k, 0, 7679));
-    Index c = k / Index{16};
-    Index f = k - c * Index{16};
-    loom::assume(loom::predicate::range(c, 0, kConvHidden - 1));
-    loom::assume(loom::predicate::range(f, 0, 15));
-    float v = static_cast<float>(loom::view::load(iv, chunk, c, f, time));
-    loom::view::store(static_cast<BFloat>(v), ov, token, k);
+  for (Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
+       token < tokens; token = token + task_stride) {
+    loom::assume(loom::predicate::lt(token, tokens));
+    Index chunk = token / Index{kTokensPerChunk};
+    Index time = token - chunk * Index{kTokensPerChunk};
+    loom::assume(loom::predicate::lt(chunk, chunks));
+    loom::assume(loom::predicate::range(time, 0, 12));
+    for (Index k = lane; k < Index{7680}; k = k + lanes) {
+      loom::assume(loom::predicate::range(k, 0, 7679));
+      Index c = k / Index{16};
+      Index f = k - c * Index{16};
+      loom::assume(loom::predicate::range(c, 0, kConvHidden - 1));
+      loom::assume(loom::predicate::range(f, 0, 15));
+      float v = static_cast<float>(loom::view::load(iv, chunk, c, f, time));
+      loom::view::store(static_cast<BFloat>(v), ov, token, k);
+    }
   }
+}
+
+[[loom::kernel(config_pack_conv3), loom::symbol("qwen_asr_conv3_pack")]]
+void qwen_asr_conv3_pack(loom::type::buffer<const BFloat> conv3,
+                         loom::type::buffer<BFloat> packed,
+                         Index chunks, Index tokens) {
+  conv3_pack_body(conv3, packed, chunks, tokens);
+}
+
+[[loom::kernel(config_cmd_conv), loom::symbol("qwen_asr_cmd_conv3_pack")]]
+void qwen_asr_cmd_conv3_pack(loom::type::buffer<unsigned char> work,
+                             loom::type::buffer<const BFloat> conv3,
+                             loom::type::buffer<BFloat> packed) {
+  int chunks_i32 = work_word(work, kWorkChunks);
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  conv3_pack_body(conv3, packed, loom::index::cast(chunks_i32),
+                  loom::index::cast(tokens_i32));
 }
 
 // --- Portable BF16 linear projection ------------------------------------
@@ -560,8 +729,8 @@ template <bool HasBias, int Epilogue>
 template <loom::type::size_type RowsN, loom::type::size_type ColsN,
           bool HasBias, int Epilogue>
 static loom::kernel::configuration config_linear(Index tokens) {
-  Index groups = (tokens + Index{7}) / Index{8};
-  return portable_task_grid(groups * Index{static_cast<long long>(RowsN)});
+  (void)tokens;
+  QWEN_ASR_LAUNCH_1024();
 }
 
 template <loom::type::size_type RowsN, loom::type::size_type ColsN,
@@ -580,7 +749,9 @@ template <loom::type::size_type RowsN, loom::type::size_type ColsN,
   Index num_tokens = tokens;
   Index groups = (num_tokens + Index{7}) / Index{8};
   Index total = groups * kRows;
-  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
   loom::assume(loom::predicate::lt(task, total));
   Index row = task % kRows;
   Index group = task / kRows;
@@ -807,6 +978,7 @@ template <loom::type::size_type RowsN, loom::type::size_type ColsN,
       }
     }
   }
+  }
 }
 
 [[loom::kernel(config_linear<1024, 7680, false, 3>),
@@ -909,16 +1081,124 @@ void qwen_asr_proj2(loom::type::buffer<const BFloat> input,
                                                    output, tokens);
 }
 
+static loom::kernel::configuration config_cmd_linear() {
+  QWEN_ASR_LAUNCH_1024();
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_conv_out")]]
+void qwen_asr_cmd_conv_out(loom::type::buffer<unsigned char> work,
+                           loom::type::buffer<const BFloat> input,
+                           loom::type::buffer<const BFloat> weight,
+                           loom::type::buffer<const BFloat> bias,
+                           loom::type::buffer<const BFloat> aux,
+                           loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 7680, false, 3>(input, weight, bias, aux, output,
+                                    loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_q")]]
+void qwen_asr_cmd_enc_q(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> input,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<const BFloat> aux,
+                        loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 1024, true, 0>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_k")]]
+void qwen_asr_cmd_enc_k(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> input,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<const BFloat> aux,
+                        loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 1024, true, 0>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_v")]]
+void qwen_asr_cmd_enc_v(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> input,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<const BFloat> aux,
+                        loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 1024, true, 0>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_o")]]
+void qwen_asr_cmd_enc_o(loom::type::buffer<unsigned char> work,
+                        loom::type::buffer<const BFloat> input,
+                        loom::type::buffer<const BFloat> weight,
+                        loom::type::buffer<const BFloat> bias,
+                        loom::type::buffer<const BFloat> aux,
+                        loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 1024, true, 2>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_fc1")]]
+void qwen_asr_cmd_enc_fc1(loom::type::buffer<unsigned char> work,
+                          loom::type::buffer<const BFloat> input,
+                          loom::type::buffer<const BFloat> weight,
+                          loom::type::buffer<const BFloat> bias,
+                          loom::type::buffer<const BFloat> aux,
+                          loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<4096, 1024, true, 1>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_fc2")]]
+void qwen_asr_cmd_enc_fc2(loom::type::buffer<unsigned char> work,
+                          loom::type::buffer<const BFloat> input,
+                          loom::type::buffer<const BFloat> weight,
+                          loom::type::buffer<const BFloat> bias,
+                          loom::type::buffer<const BFloat> aux,
+                          loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 4096, true, 2>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_proj1")]]
+void qwen_asr_cmd_enc_proj1(loom::type::buffer<unsigned char> work,
+                            loom::type::buffer<const BFloat> input,
+                            loom::type::buffer<const BFloat> weight,
+                            loom::type::buffer<const BFloat> bias,
+                            loom::type::buffer<const BFloat> aux,
+                            loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<1024, 1024, true, 0>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
+[[loom::kernel(config_cmd_linear), loom::symbol("qwen_asr_cmd_enc_proj2")]]
+void qwen_asr_cmd_enc_proj2(loom::type::buffer<unsigned char> work,
+                            loom::type::buffer<const BFloat> input,
+                            loom::type::buffer<const BFloat> weight,
+                            loom::type::buffer<const BFloat> bias,
+                            loom::type::buffer<const BFloat> aux,
+                            loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  linear_body<2048, 1024, true, 0>(input, weight, bias, aux, output,
+                                   loom::index::cast(tokens_i32));
+}
+
 // --- Encoder layer normalization ----------------------------------------
 
 template <loom::type::size_type DimN>
 static loom::kernel::configuration config_layernorm(Index tokens) {
-  unsigned wg = loom::target::subgroup::size();
-  unsigned groups = static_cast<unsigned>(static_cast<long long>(tokens));
-  if (groups < 1u) {
-    groups = 1u;
-  }
-  return {{groups, 1u, 1u}, {wg, 1u, 1u}};
+  (void)tokens;
+  QWEN_ASR_LAUNCH_1024();
 }
 
 template <loom::type::size_type DimN>
@@ -937,37 +1217,37 @@ template <loom::type::size_type DimN>
       output, loom::type::indices{tokens});
   auto wv = loom::buffer::view<DimN>(loom::buffer::cast<const BFloat>(weight), {});
   auto bv = loom::buffer::view<DimN>(loom::buffer::cast<const BFloat>(bias), {});
-  Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
-  if (token >= tokens) {
-    return;
-  }
-  loom::assume(loom::predicate::lt(token, tokens));
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  float local_sum = 0.0f;
-  for (Index d = lane; d < kDim; d = d + lanes) {
-    loom::assume(loom::predicate::range(d, 0, kDimMax));
-    local_sum = local_sum + static_cast<float>(loom::view::load(iv, token, d));
-  }
-  float total = loom::kernel::workgroup::reduce::addf(local_sum);
-  float mean = total / static_cast<float>(DimN);
-  float local_var = 0.0f;
-  for (Index d = lane; d < kDim; d = d + lanes) {
-    loom::assume(loom::predicate::range(d, 0, kDimMax));
-    float x = static_cast<float>(loom::view::load(iv, token, d));
-    float diff = x - mean;
-    local_var = local_var + diff * diff;
-  }
-  float var_sum = loom::kernel::workgroup::reduce::addf(local_var);
-  float var = var_sum / static_cast<float>(DimN);
-  float inv = loom::scalar::approximate::rsqrtf(var + kEps);
-  for (Index d = lane; d < kDim; d = d + lanes) {
-    loom::assume(loom::predicate::range(d, 0, kDimMax));
-    float x = static_cast<float>(loom::view::load(iv, token, d));
-    float w = static_cast<float>(loom::view::load(wv, d));
-    float b = static_cast<float>(loom::view::load(bv, d));
-    float y = (x - mean) * inv * w + b;
-    loom::view::store(static_cast<BFloat>(y), ov, token, d);
+  for (Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
+       token < tokens; token = token + task_stride) {
+    loom::assume(loom::predicate::lt(token, tokens));
+    float local_sum = 0.0f;
+    for (Index d = lane; d < kDim; d = d + lanes) {
+      loom::assume(loom::predicate::range(d, 0, kDimMax));
+      local_sum = local_sum + static_cast<float>(loom::view::load(iv, token, d));
+    }
+    float total = loom::kernel::workgroup::reduce::addf(local_sum);
+    float mean = total / static_cast<float>(DimN);
+    float local_var = 0.0f;
+    for (Index d = lane; d < kDim; d = d + lanes) {
+      loom::assume(loom::predicate::range(d, 0, kDimMax));
+      float x = static_cast<float>(loom::view::load(iv, token, d));
+      float diff = x - mean;
+      local_var = local_var + diff * diff;
+    }
+    float var_sum = loom::kernel::workgroup::reduce::addf(local_var);
+    float var = var_sum / static_cast<float>(DimN);
+    float inv = loom::scalar::approximate::rsqrtf(var + kEps);
+    for (Index d = lane; d < kDim; d = d + lanes) {
+      loom::assume(loom::predicate::range(d, 0, kDimMax));
+      float x = static_cast<float>(loom::view::load(iv, token, d));
+      float w = static_cast<float>(loom::view::load(wv, d));
+      float b = static_cast<float>(loom::view::load(bv, d));
+      float y = (x - mean) * inv * w + b;
+      loom::view::store(static_cast<BFloat>(y), ov, token, d);
+    }
   }
 }
 
@@ -981,15 +1261,25 @@ void qwen_asr_enc_layernorm(loom::type::buffer<const BFloat> input,
   layernorm_body<kEncoderDim>(input, weight, bias, output, tokens);
 }
 
+[[loom::kernel(config_cmd_conv), loom::symbol("qwen_asr_cmd_enc_layernorm")]]
+void qwen_asr_cmd_enc_layernorm(loom::type::buffer<unsigned char> work,
+                                loom::type::buffer<const BFloat> input,
+                                loom::type::buffer<const BFloat> weight,
+                                loom::type::buffer<const BFloat> bias,
+                                loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  layernorm_body<kEncoderDim>(input, weight, bias, output,
+                              loom::index::cast(tokens_i32));
+}
+
 // --- Encoder windowed attention -----------------------------------------
 
 static loom::kernel::configuration config_encoder_attn(Index tokens) {
-  return portable_task_grid(tokens * Index{kEncoderHeads});
+  QWEN_ASR_LAUNCH_1024();
 }
 
-[[loom::kernel(config_encoder_attn),
-  loom::symbol("qwen_asr_enc_attn_weights")]]
-void qwen_asr_enc_attn_weights(loom::type::buffer<const BFloat> q,
+[[loom::inline]] void enc_attn_weights_body(
+                               loom::type::buffer<const BFloat> q,
                                loom::type::buffer<const BFloat> k,
                                loom::type::buffer<float> weights,
                                Index tokens) {
@@ -1001,69 +1291,88 @@ void qwen_asr_enc_attn_weights(loom::type::buffer<const BFloat> q,
   auto wv = loom::buffer::view<loom::type::dynamic, kEncoderHeads,
                                kEncoderWindowTokens>(
       weights, loom::type::indices{tokens});
-  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
   Index total = tokens * Index{kEncoderHeads};
-  loom::assume(loom::predicate::lt(task, total));
-  Index token = task / Index{kEncoderHeads};
-  Index head = task % Index{kEncoderHeads};
-  loom::assume(loom::predicate::lt(token, tokens));
-  loom::assume(loom::predicate::range(head, 0, kEncoderHeads - 1));
-  Index window_start =
-      (token / Index{kEncoderWindowTokens}) * Index{kEncoderWindowTokens};
-  Index window_end = loom::index::min(
-      window_start + Index{kEncoderWindowTokens}, tokens);
-  Index len = window_end - window_start;
-  loom::assume(loom::predicate::range(len, 1, kEncoderWindowTokens));
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  Index head_base = head * Index{kEncoderHeadDim};
-  // Dot products for every key in the window.
-  for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
-    loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
-    Index key = window_start + idx;
-    loom::assume(loom::predicate::lt(key, tokens));
-    float partial = 0.0f;
-    for (Index d = lane; d < Index{kEncoderHeadDim}; d = d + lanes) {
-      loom::assume(loom::predicate::range(d, 0, kEncoderHeadDim - 1));
-      Index channel = head_base + d;
-      loom::assume(loom::predicate::range(channel, 0, kEncoderDim - 1));
-      float qv_val = static_cast<float>(loom::view::load(qv, token, channel));
-      float kv_val = static_cast<float>(loom::view::load(kv, key, channel));
-      partial = partial + qv_val * kv_val;
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index token = task / Index{kEncoderHeads};
+    Index head = task % Index{kEncoderHeads};
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::range(head, 0, kEncoderHeads - 1));
+    Index window_start =
+        (token / Index{kEncoderWindowTokens}) * Index{kEncoderWindowTokens};
+    Index window_end = loom::index::min(
+        window_start + Index{kEncoderWindowTokens}, tokens);
+    Index len = window_end - window_start;
+    loom::assume(loom::predicate::range(len, 1, kEncoderWindowTokens));
+    Index head_base = head * Index{kEncoderHeadDim};
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
+      Index key = window_start + idx;
+      loom::assume(loom::predicate::lt(key, tokens));
+      float partial = 0.0f;
+      for (Index d = lane; d < Index{kEncoderHeadDim}; d = d + lanes) {
+        loom::assume(loom::predicate::range(d, 0, kEncoderHeadDim - 1));
+        Index channel = head_base + d;
+        loom::assume(loom::predicate::range(channel, 0, kEncoderDim - 1));
+        float qv_val = static_cast<float>(loom::view::load(qv, token, channel));
+        float kv_val = static_cast<float>(loom::view::load(kv, key, channel));
+        partial = partial + qv_val * kv_val;
+      }
+      float dot = loom::kernel::workgroup::reduce::addf(partial);
+      if (lane == Index{0}) {
+        loom::view::store(dot * 0.125f, wv, token, head, idx);
+      }
     }
-    float dot = loom::kernel::workgroup::reduce::addf(partial);
-    if (lane == Index{0}) {
-      loom::view::store(dot * 0.125f, wv, token, head, idx);
+    float local_max = -1.0e30f;
+    for (Index idx = lane; idx < len; idx = idx + lanes) {
+      loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      local_max = s > local_max ? s : local_max;
     }
-  }
-  // Max and normalizing sum across the window.
-  float local_max = -1.0e30f;
-  for (Index idx = lane; idx < len; idx = idx + lanes) {
-    loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
-    float s = loom::view::load(wv, token, head, idx);
-    local_max = s > local_max ? s : local_max;
-  }
-  float max_score = loom::kernel::workgroup::reduce::maxnumf(local_max);
-  float local_sum = 0.0f;
-  for (Index idx = lane; idx < len; idx = idx + lanes) {
-    loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
-    float s = loom::view::load(wv, token, head, idx);
-    local_sum = local_sum +
-                loom::scalar::approximate::expf(s - max_score);
-  }
-  float sum_exp = loom::kernel::workgroup::reduce::addf(local_sum);
-  float inv_sum = 1.0f / sum_exp;
-  for (Index idx = lane; idx < len; idx = idx + lanes) {
-    loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
-    float s = loom::view::load(wv, token, head, idx);
-    float p = loom::scalar::approximate::expf(s - max_score) * inv_sum;
-    loom::view::store(p, wv, token, head, idx);
+    float max_score = loom::kernel::workgroup::reduce::maxnumf(local_max);
+    float local_sum = 0.0f;
+    for (Index idx = lane; idx < len; idx = idx + lanes) {
+      loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      local_sum = local_sum +
+                  loom::scalar::approximate::expf(s - max_score);
+    }
+    float sum_exp = loom::kernel::workgroup::reduce::addf(local_sum);
+    float inv_sum = 1.0f / sum_exp;
+    for (Index idx = lane; idx < len; idx = idx + lanes) {
+      loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      float p = loom::scalar::approximate::expf(s - max_score) * inv_sum;
+      loom::view::store(p, wv, token, head, idx);
+    }
   }
 }
 
 [[loom::kernel(config_encoder_attn),
-  loom::symbol("qwen_asr_enc_attn_values")]]
-void qwen_asr_enc_attn_values(loom::type::buffer<const float> weights,
+  loom::symbol("qwen_asr_enc_attn_weights")]]
+void qwen_asr_enc_attn_weights(loom::type::buffer<const BFloat> q,
+                               loom::type::buffer<const BFloat> k,
+                               loom::type::buffer<float> weights,
+                               Index tokens) {
+  enc_attn_weights_body(q, k, weights, tokens);
+}
+
+[[loom::kernel(config_cmd_conv),
+  loom::symbol("qwen_asr_cmd_enc_attn_weights")]]
+void qwen_asr_cmd_enc_attn_weights(loom::type::buffer<unsigned char> work,
+                                   loom::type::buffer<const BFloat> q,
+                                   loom::type::buffer<const BFloat> k,
+                                   loom::type::buffer<float> weights) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  enc_attn_weights_body(q, k, weights, loom::index::cast(tokens_i32));
+}
+
+[[loom::inline]] void enc_attn_values_body(
+                              loom::type::buffer<const float> weights,
                               loom::type::buffer<const BFloat> v,
                               loom::type::buffer<BFloat> output,
                               Index tokens) {
@@ -1075,35 +1384,57 @@ void qwen_asr_enc_attn_values(loom::type::buffer<const float> weights,
       v, loom::type::indices{tokens});
   auto ov = loom::buffer::view<loom::type::dynamic, kEncoderDim>(
       output, loom::type::indices{tokens});
-  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
   Index total = tokens * Index{kEncoderHeads};
-  loom::assume(loom::predicate::lt(task, total));
-  Index token = task / Index{kEncoderHeads};
-  Index head = task % Index{kEncoderHeads};
-  loom::assume(loom::predicate::lt(token, tokens));
-  loom::assume(loom::predicate::range(head, 0, kEncoderHeads - 1));
-  Index window_start =
-      (token / Index{kEncoderWindowTokens}) * Index{kEncoderWindowTokens};
-  Index window_end = loom::index::min(
-      window_start + Index{kEncoderWindowTokens}, tokens);
-  Index len = window_end - window_start;
-  loom::assume(loom::predicate::range(len, 1, kEncoderWindowTokens));
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
   Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
   Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
-  Index head_base = head * Index{kEncoderHeadDim};
-  for (Index d = lane; d < Index{kEncoderHeadDim}; d = d + lanes) {
-    loom::assume(loom::predicate::range(d, 0, kEncoderHeadDim - 1));
-    Index channel = head_base + d;
-    loom::assume(loom::predicate::range(channel, 0, kEncoderDim - 1));
-    float acc = 0.0f;
-    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
-      loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
-      Index key = window_start + idx;
-      loom::assume(loom::predicate::lt(key, tokens));
-      float p = loom::view::load(wv, token, head, idx);
-      float vv_val = static_cast<float>(loom::view::load(vv, key, channel));
-      acc = acc + p * vv_val;
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index token = task / Index{kEncoderHeads};
+    Index head = task % Index{kEncoderHeads};
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::range(head, 0, kEncoderHeads - 1));
+    Index window_start =
+        (token / Index{kEncoderWindowTokens}) * Index{kEncoderWindowTokens};
+    Index window_end = loom::index::min(
+        window_start + Index{kEncoderWindowTokens}, tokens);
+    Index len = window_end - window_start;
+    loom::assume(loom::predicate::range(len, 1, kEncoderWindowTokens));
+    Index head_base = head * Index{kEncoderHeadDim};
+    for (Index d = lane; d < Index{kEncoderHeadDim}; d = d + lanes) {
+      loom::assume(loom::predicate::range(d, 0, kEncoderHeadDim - 1));
+      Index channel = head_base + d;
+      loom::assume(loom::predicate::range(channel, 0, kEncoderDim - 1));
+      float acc = 0.0f;
+      for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+        loom::assume(loom::predicate::range(idx, 0, kEncoderWindowTokens - 1));
+        Index key = window_start + idx;
+        loom::assume(loom::predicate::lt(key, tokens));
+        float p = loom::view::load(wv, token, head, idx);
+        float vv_val = static_cast<float>(loom::view::load(vv, key, channel));
+        acc = acc + p * vv_val;
+      }
+      loom::view::store(static_cast<BFloat>(acc), ov, token, channel);
     }
-    loom::view::store(static_cast<BFloat>(acc), ov, token, channel);
   }
+}
+
+[[loom::kernel(config_encoder_attn),
+  loom::symbol("qwen_asr_enc_attn_values")]]
+void qwen_asr_enc_attn_values(loom::type::buffer<const float> weights,
+                              loom::type::buffer<const BFloat> v,
+                              loom::type::buffer<BFloat> output,
+                              Index tokens) {
+  enc_attn_values_body(weights, v, output, tokens);
+}
+
+[[loom::kernel(config_cmd_conv),
+  loom::symbol("qwen_asr_cmd_enc_attn_values")]]
+void qwen_asr_cmd_enc_attn_values(loom::type::buffer<unsigned char> work,
+                                  loom::type::buffer<const float> weights,
+                                  loom::type::buffer<const BFloat> v,
+                                  loom::type::buffer<BFloat> output) {
+  int tokens_i32 = work_word(work, kWorkAudioTokens);
+  enc_attn_values_body(weights, v, output, loom::index::cast(tokens_i32));
 }

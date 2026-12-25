@@ -65,11 +65,13 @@ inline constexpr long long kLanguageToken = 11528;
 // --- Work payload layout -------------------------------------------------
 
 inline constexpr long long kWorkHeaderWords = 16;
+inline constexpr long long kWorkHeaderBytes = kWorkHeaderWords * 4;
+inline constexpr long long kWorkHeaderOffset = 0;
+inline constexpr long long kWorkPcmOffset = kWorkHeaderBytes;
 inline constexpr long long kWorkSamples = kMaxSamples;
 inline constexpr long long kWorkPcmBytes = kWorkSamples * 4;
-inline constexpr long long kWorkHeaderOffset = kWorkPcmBytes;
-inline constexpr long long kWorkHeaderBytes = kWorkHeaderWords * 4;
-inline constexpr long long kWorkBytes = kWorkPcmBytes + kWorkHeaderBytes;
+inline constexpr long long kWorkBytes = kWorkPcmOffset + kWorkPcmBytes;
+inline constexpr long long kWorkPromptOffset = kWorkHeaderBytes;
 
 // Work stage tags.
 inline constexpr int kStageEncode = 0;

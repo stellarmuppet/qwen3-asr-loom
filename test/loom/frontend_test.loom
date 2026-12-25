@@ -3,7 +3,7 @@
 // on full and partial 1 s chunks.
 
 kernel.decl @qwen_asr_mel_tables() launch(%tables: buffer)
-kernel.decl @qwen_asr_fbank_power(%valid_frames: index) launch(%pcm: buffer, %tables: buffer, %power: buffer, %sample_count: i32, %valid_frames_i32: i32)
+kernel.decl @qwen_asr_fbank_power(%valid_frames: index) launch(%pcm: buffer, %tables: buffer, %power: buffer, %sample_count: i32, %valid_frames_i32: i32, %pcm_offset: offset)
 kernel.decl @qwen_asr_fbank_mel(%valid_frames: index) launch(%tables: buffer, %power: buffer, %mel_spec: buffer, %frame_max: buffer, %valid_frames_i32: i32)
 kernel.decl @qwen_asr_fbank_global() launch(%frame_max: buffer, %stats: buffer, %valid_frames_i32: i32)
 kernel.decl @qwen_asr_fbank_finalize(%padded_frames: index) launch(%mel_spec: buffer, %stats: buffer, %out: buffer, %valid_frames_i32: i32, %padded_frames_i32: i32)
@@ -23,7 +23,8 @@ check.case public @fbank_one_second {
   %valid_i32 = check.literal value(100) : i32
   %padded_i32 = check.literal value(100) : i32
   kernel.launch @qwen_asr_mel_tables(%tables) : (tensor<186928xf32>)
-  kernel.launch @qwen_asr_fbank_power[%valid](%pcm, %tables, %power, %sample_i32, %valid_i32) : [index](tensor<16000xf32>, tensor<186928xf32>, tensor<20100xf32>, i32, i32)
+    %off0 = check.literal value(0) : offset
+  kernel.launch @qwen_asr_fbank_power[%valid](%pcm, %tables, %power, %sample_i32, %valid_i32, %off0) : [index](tensor<16000xf32>, tensor<186928xf32>, tensor<20100xf32>, i32, i32, offset)
   kernel.launch @qwen_asr_fbank_mel[%valid](%tables, %power, %mel_spec, %frame_max, %valid_i32) : [index](tensor<186928xf32>, tensor<20100xf32>, tensor<12800xf32>, tensor<100xf32>, i32)
   kernel.launch @qwen_asr_fbank_global(%frame_max, %stats, %valid_i32) : (tensor<100xf32>, tensor<8xf32>, i32)
   kernel.launch @qwen_asr_fbank_finalize[%padded](%mel_spec, %stats, %mel, %valid_i32, %padded_i32) : [index](tensor<12800xf32>, tensor<8xf32>, tensor<100x128xf32>, i32, i32)
@@ -46,7 +47,8 @@ check.case public @fbank_partial_chunks {
   %valid_i32 = check.literal value(150) : i32
   %padded_i32 = check.literal value(200) : i32
   kernel.launch @qwen_asr_mel_tables(%tables) : (tensor<186928xf32>)
-  kernel.launch @qwen_asr_fbank_power[%valid](%pcm, %tables, %power, %sample_i32, %valid_i32) : [index](tensor<24000xf32>, tensor<186928xf32>, tensor<30150xf32>, i32, i32)
+    %off0 = check.literal value(0) : offset
+  kernel.launch @qwen_asr_fbank_power[%valid](%pcm, %tables, %power, %sample_i32, %valid_i32, %off0) : [index](tensor<24000xf32>, tensor<186928xf32>, tensor<30150xf32>, i32, i32, offset)
   kernel.launch @qwen_asr_fbank_mel[%valid](%tables, %power, %mel_spec, %frame_max, %valid_i32) : [index](tensor<186928xf32>, tensor<30150xf32>, tensor<19200xf32>, tensor<150xf32>, i32)
   kernel.launch @qwen_asr_fbank_global(%frame_max, %stats, %valid_i32) : (tensor<150xf32>, tensor<8xf32>, i32)
   kernel.launch @qwen_asr_fbank_finalize[%padded](%mel_spec, %stats, %mel, %valid_i32, %padded_i32) : [index](tensor<19200xf32>, tensor<8xf32>, tensor<200x128xf32>, i32, i32)

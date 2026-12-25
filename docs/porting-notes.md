@@ -151,10 +151,15 @@
 - Tokenizer: Qwen2 BPE; encode with added special tokens recognized as
   special tokens (the chat template text is tokenized as ordinary text
   containing special-token strings, which the tokenizer matches as added
-  tokens). Output decoding skips special tokens; the service strips the
-  `language ...<asr_text>` prefix when present and applies the publisher's
-  repetition cleanup (`threshold=20`) only if needed (v0 keeps raw text
-  otherwise; documented).
+  tokens). Prompt tokenization is byte-for-byte checked against the
+  reference token list (`POST /tokenize` oracle in `test/smoke_asr.py`).
+  Generated token IDs exclude EOS tokens (`151643`, `151645`) and are decoded
+  with special tokens retained (`decode(ids, flags=0, capacity=8192)`); the
+  service takes text after the last literal `<asr_text>` marker when present
+  and trims ASCII whitespace from both ends. Forced-language prompts emit
+  text without a marker, so the full decoded string is trimmed. No
+  publisher repetition-cleanup pass is applied in v0; raw model text is
+  emitted.
 
 ### Decoder (Qwen3-1.7B)
 
@@ -184,7 +189,17 @@
 - Max audio length in v0 preset: 30 s (480,000 samples at 16 kHz); longer
   uploads are rejected by the service frame limit. Context capacity 1024
   tokens (prompt + generated) covers 30 s audio (390 audio tokens) plus
-  prompt and 256 generated tokens.
+  prompt and 256 generated tokens; `prepare_work` caps `max_output` to the
+  remaining context budget (`min(256, 1025 - prompt_tokens)`).
+- Decoder command-program design: all dynamic request extents (token counts,
+  prompt/audio tokens, decode position) are stored in the 64-byte work
+  header at offset 0. Command programs only issue fixed-count launches;
+  command-specific kernels (`qwen_asr_cmd_*`) read the work header inside
+  the kernel. The decoder `lm_head` launch always uses one hidden row
+  (`last_hidden` for prefill/decode) because prefill selects the last
+  prompt position first. Kernels grid-stride over dynamic task domains with
+  a fixed 1024-workgroup launch configuration, which is portable across
+  gfx11 and x86 task targets under Loom's exact-dispatch-count rule.
 
 ### Optional activity / auxiliary outputs
 
@@ -199,21 +214,27 @@
   `bf16` variant; presets `default` (GPU) and `cpu` (same programs/weights,
   execution differs by deployment device).
 - `program/model/`: portable C++ kernels and command programs:
-  - `model.h` / `model_math.h`: geometry, config declarations, helpers.
+  - `model.h` / `model_math.h`: geometry, workspace/stream layouts, work
+    header offsets, portable grid helpers, BF16/GELU/SiLU helpers.
   - `audio.cxx`: log-mel front end, conv/downsample, encoder layers,
-    projector.
+    projector, plus `qwen_asr_cmd_*` work-header-reading encoder kernels.
   - `decoder.cxx`: embedding, RMSNorm, linear projections, RoPE, causal
-    attention with KV cache, SwiGLU, lm_head argmax.
-  - `commands.cxx`: `encode`, `prefill`, `decode` command programs
-    (unrolled over 24 encoder / 28 decoder layers at planning time).
-- `program/service/recognition/`: `prepare.cxx` (cold preparation and
-  parameter binding) and `control.cxx` (recognition ABI 1 host control:
-  request validation, PCM accumulation, work packing, completion, token
-  decoding and transcript events).
-- `motif/`: shared portable helpers adapted from hrx-library with upstream
-  headers/provenance.
-- `test/`: `loom/` check.case kernel tests, `run_loom_unit.py` dual-target
-  runner, `smoke_asr.py`, `asr_boundary.py`, `bench_asr.py`.
+    attention with KV cache, SwiGLU, lm_head argmax, plus command-specific
+    decoder kernels that read work-header extents/positions.
+  - `commands.cxx`: `encode`, `prefill`, `decode`, `finalize` command
+    programs (unrolled over 24 encoder / 28 decoder layers at planning
+    time); no dynamic scalar reads occur in command schedules.
+  - `weights.loom`: identity `prepare_weight` policy (canonical checkpoint
+    tensors load directly).
+- `program/service/recognition/`: `prepare.cxx` (cold preparation, four
+  stages, parameter binding, sample/event/stream geometry) and `control.cxx`
+  (recognition ABI 1 host control: request validation, prompt template and
+  language canonicalization, PCM accumulation, work packing, batch plan,
+  completion, token decoding and transcript events).
+- `test/`: `loom/` check.case kernel tests and production-shape kernel
+  benchmarks (`bench_kernels.loom`), `run_loom_unit.py` dual-target runner,
+  `run_loom_bench.py` isolated benchmark runner, `smoke_asr.py`,
+  `asr_boundary.py`, `bench_asr.py`, and `bench_cases.json`.
 - No weights or tokenizer files are committed; the card points at origins
   and the local serving copy lives in the git-ignored `checkpoints/` /
   `asset/` paths.

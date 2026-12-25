@@ -1,0 +1,23 @@
+{
+  "description": "Local benchmark fixtures derived from scratch/audio/asr_zh.wav and the librosa-resampled 16 kHz asr_en.wav; not committed to git. Each case exercises one utterance-length bucket: 2 s quip, 8 s typical, 20 s long.",
+  "cases": [
+    {
+      "name": "short_2s",
+      "wav": "scratch/audio/bench_short_2s.wav",
+      "language": "Chinese",
+      "reference": "甚至出现交易。"
+    },
+    {
+      "name": "med_8s",
+      "wav": "scratch/audio/bench_med_8s.wav",
+      "language": "English",
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music."
+    },
+    {
+      "name": "long_20s",
+      "wav": "scratch/audio/bench_long_20s.wav",
+      "language": "",
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music didn't do overly well. But he did very well when he started writing for other people."
+    }
+  ]
+}

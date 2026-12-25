@@ -13,6 +13,7 @@ time. One GPU process runs at a time with a short pause between processes.
 
 import argparse
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -60,18 +61,23 @@ def main():
     parser.add_argument("--sanitizer", default="")
     args = parser.parse_args()
 
-    bin_dir = pathlib.Path(args.loom_bin_dir) if args.loom_bin_dir else None
+    explicit = args.loom_bin_dir or os.environ.get("LOOM_BIN_DIR", "")
+    bin_dir = pathlib.Path(explicit) if explicit else None
+
     def tool(name):
-        candidate = bin_dir / name if bin_dir else None
-        if candidate and candidate.exists():
-            return str(candidate)
+        candidates = []
+        if bin_dir:
+            candidates.append(bin_dir / name)
         resolved = shutil.which(name)
         if resolved:
-            return resolved
-        venv = ROOT.parent.parent / ".venv" / "bin" / name
-        if venv.exists():
-            return str(venv)
-        raise SystemExit(f"missing tool: {name}")
+            candidates.append(pathlib.Path(resolved))
+        candidates.append(ROOT.parent.parent / ".venv" / "bin" / name)
+        candidates.append(pathlib.Path("/home/stella/workspace/venvs/hrx-serve/bin") / name)
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+        raise SystemExit(
+            f"missing tool: {name}; pass --loom-bin-dir or set LOOM_BIN_DIR")
 
     loom_link = tool("loom-link")
     loom_test = tool("loom-test")
@@ -94,7 +100,8 @@ def main():
             if path.suffix != ".cxx":
                 materialized.append(source)
                 continue
-            output = imported_dir / path.with_suffix(".loom")
+            relative = path.relative_to(ROOT)
+            output = imported_dir / relative.with_suffix(".loom")
             output.parent.mkdir(parents=True, exist_ok=True)
             command = [
                 loom_import_cxx,

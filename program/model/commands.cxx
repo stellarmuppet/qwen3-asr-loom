@@ -1,19 +1,14 @@
 // Copyright 2026 stellarmuppet
 // SPDX-License-Identifier: Apache-2.0
 //
-// Qwen3-ASR-1.7B recognition service command programs: audio encode,
-// decoder prefill, and single-token decode.
+// Qwen3-ASR-1.7B recognition service command programs. All dynamic request
+// extents live in the work header and are read by command-specific kernels;
+// command schedules themselves contain only fixed launches, allocations,
+// parameter views, and arithmetic over unrolled layer indices.
 
-#include "audio.cxx"
+#include "decoder.cxx"
 
 #include <loomcxx/command.h>
-
-// --- Shared workspace helpers -------------------------------------------
-
-[[loom::inline]] int load_word(loom::type::view<loom::type::shape<16>, int> header,
-                               int word) {
-  return loom::view::load(header, Index{word});
-}
 
 // --- Audio encode stage --------------------------------------------------
 
@@ -28,18 +23,6 @@ void qwen_asr_encode(
   (void)requests;
   (void)conditioning;
   (void)output;
-  auto header = loom::buffer::view<16>(loom::buffer::cast<int>(work),
-                                       Offset{kWorkHeaderOffset}, {});
-  int sample_count = load_word(header, kWorkSampleCount);
-  int valid_frames_i32 = load_word(header, kWorkValidFrames);
-  int padded_frames_i32 = load_word(header, kWorkPaddedFrames);
-  int chunks_i32 = load_word(header, kWorkChunks);
-  int tokens_i32 = load_word(header, kWorkAudioTokens);
-  Index valid_frames = loom::index::cast(valid_frames_i32);
-  Index padded_frames = loom::index::cast(padded_frames_i32);
-  Index chunks = loom::index::cast(chunks_i32);
-  Index tokens = loom::index::cast(tokens_i32);
-
   auto* tables_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{kTablesFloats});
   auto tables = loom::buffer::root(tables_storage);
   auto* posemb_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kTokensPerChunk * kEncoderDim});
@@ -62,7 +45,7 @@ void qwen_asr_encode(
   auto conv2 = loom::buffer::root(conv2_storage);
   auto* conv3_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxChunks * kConvHidden * 16 * 13});
   auto conv3 = loom::buffer::root(conv3_storage);
-  auto* conv3_packed_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxAudioTokens * kConvHidden * 16 * 13});
+  auto* conv3_packed_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxAudioTokens * 7680});
   auto conv3_packed = loom::buffer::root(conv3_packed_storage);
   auto* hidden_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxAudioTokens * kEncoderDim});
   auto hidden = loom::buffer::root(hidden_storage);
@@ -82,28 +65,14 @@ void qwen_asr_encode(
       Index{kMaxAudioTokens * kEncoderHeads * kEncoderWindowTokens});
   auto attn_weights = loom::buffer::root(attn_weights_storage);
 
-  // Front end: tables, position table, log-mel, BF16 cast.
   loom::kernel::launch<qwen_asr_mel_tables>(tables);
   loom::kernel::launch<qwen_asr_posemb>(posemb);
-  loom::kernel::launch<qwen_asr_fbank_power>(
-      loom::kernel::workload(valid_frames),
-      loom::buffer::cast<const float>(work), loom::buffer::cast<const float>(tables),
-      power, sample_count, valid_frames_i32);
-  loom::kernel::launch<qwen_asr_fbank_mel>(
-      loom::kernel::workload(valid_frames),
-      loom::buffer::cast<const float>(tables), loom::buffer::cast<const float>(power),
-      mel_spec, frame_max, valid_frames_i32);
-  loom::kernel::launch<qwen_asr_fbank_global>(frame_max, stats, valid_frames_i32);
-  loom::kernel::launch<qwen_asr_fbank_finalize>(
-      loom::kernel::workload(padded_frames),
-      loom::buffer::cast<const float>(mel_spec), loom::buffer::cast<const float>(stats),
-      mel_f32, valid_frames_i32, padded_frames_i32);
-  Index mel_elems = padded_frames * Index{kMelBins};
-  loom::kernel::launch<qwen_asr_cast_bf16>(
-      loom::kernel::workload(mel_elems), loom::buffer::cast<const float>(mel_f32),
-      mel_bf16, mel_elems);
+  loom::kernel::launch<qwen_asr_cmd_fbank_power>(work, loom::buffer::cast<const float>(tables), power);
+  loom::kernel::launch<qwen_asr_cmd_fbank_mel>(work, loom::buffer::cast<const float>(tables), power, mel_spec, frame_max);
+  loom::kernel::launch<qwen_asr_cmd_fbank_global>(work, frame_max, stats);
+  loom::kernel::launch<qwen_asr_cmd_fbank_finalize>(work, mel_spec, stats, mel_f32);
+  loom::kernel::launch<qwen_asr_cmd_cast_bf16>(work, loom::buffer::cast<const float>(mel_f32), mel_bf16);
 
-  // Conv downsampling.
   auto conv1_w = loom::command::parameter<
       loom::type::shape<480, 1, 3, 3>, const BFloat>(
       parameters, "thinker.audio_tower.conv2d1.weight");
@@ -119,29 +88,25 @@ void qwen_asr_encode(
       parameters, "thinker.audio_tower.conv2d3.weight");
   auto conv3_b = loom::command::parameter<loom::type::shape<480>, const BFloat>(
       parameters, "thinker.audio_tower.conv2d3.bias");
-  loom::kernel::launch<qwen_asr_conv1>(
-      loom::kernel::workload(chunks), mel_bf16,
-      loom::command::base(conv1_w), loom::command::base(conv1_b), conv1, chunks);
-  loom::kernel::launch<qwen_asr_conv2>(
-      loom::kernel::workload(chunks), conv1,
-      loom::command::base(conv2_w), loom::command::base(conv2_b), conv2, chunks);
-  loom::kernel::launch<qwen_asr_conv3>(
-      loom::kernel::workload(chunks), conv2,
-      loom::command::base(conv3_w), loom::command::base(conv3_b), conv3, chunks);
-  loom::kernel::launch<qwen_asr_conv3_pack>(
-      loom::kernel::workload(tokens), conv3, conv3_packed, chunks, tokens);
+  loom::kernel::launch<qwen_asr_cmd_conv1>(
+      work, mel_bf16, loom::command::base(conv1_w),
+      loom::command::base(conv1_b), conv1);
+  loom::kernel::launch<qwen_asr_cmd_conv2>(
+      work, conv1, loom::command::base(conv2_w),
+      loom::command::base(conv2_b), conv2);
+  loom::kernel::launch<qwen_asr_cmd_conv3>(
+      work, conv2, loom::command::base(conv3_w),
+      loom::command::base(conv3_b), conv3);
+  loom::kernel::launch<qwen_asr_cmd_conv3_pack>(work, conv3, conv3_packed);
 
-  // conv_out + sinusoidal positions -> encoder hidden.
   auto conv_out_w = loom::command::parameter<
       loom::type::shape<1024, 7680>, const BFloat>(
       parameters, "thinker.audio_tower.conv_out.weight");
   auto conv_out_base = loom::command::base(conv_out_w);
   auto posemb_base = loom::buffer::cast<const BFloat>(posemb);
-  loom::kernel::launch<qwen_asr_conv_out>(
-      loom::kernel::workload(tokens), conv3_packed, conv_out_base, conv_out_base,
-      posemb_base, hidden, tokens);
+  loom::kernel::launch<qwen_asr_cmd_conv_out>(
+      work, conv3_packed, conv_out_base, conv_out_base, posemb_base, hidden);
 
-  // 24 encoder layers.
   [[loom::unroll]] for (Index layer = Index{0}; layer < Index{kEncoderLayers};
                         layer = layer + Index{1}) {
     auto ln1_w = loom::command::parameter<loom::type::shape<1024>, const BFloat>(
@@ -177,40 +142,46 @@ void qwen_asr_encode(
     auto fc2_b = loom::command::parameter<loom::type::shape<1024>, const BFloat>(
         parameters, "thinker.audio_tower.layers.{}.fc2.bias", layer);
 
-    loom::kernel::launch<qwen_asr_enc_layernorm>(
-        loom::kernel::workload(tokens), hidden,
-        loom::command::base(ln1_w), loom::command::base(ln1_b), normed, tokens);
-    loom::kernel::launch<qwen_asr_enc_q>(
-        loom::kernel::workload(tokens), normed,
-        loom::command::base(q_w), loom::command::base(q_b), loom::command::base(q_w),
-        q, tokens);
-    loom::kernel::launch<qwen_asr_enc_k>(
-        loom::kernel::workload(tokens), normed,
-        loom::command::base(k_w), loom::command::base(k_b), loom::command::base(k_w),
-        k, tokens);
-    loom::kernel::launch<qwen_asr_enc_v>(
-        loom::kernel::workload(tokens), normed,
-        loom::command::base(v_w), loom::command::base(v_b), loom::command::base(v_w),
-        v, tokens);
-    loom::kernel::launch<qwen_asr_enc_attn_weights>(
-        loom::kernel::workload(tokens), q, k, attn_weights, tokens);
-    loom::kernel::launch<qwen_asr_enc_attn_values>(
-        loom::kernel::workload(tokens), attn_weights, v, attn, tokens);
-    loom::kernel::launch<qwen_asr_enc_o>(
-        loom::kernel::workload(tokens), attn,
-        loom::command::base(o_w), loom::command::base(o_b),
-        loom::buffer::cast<const BFloat>(hidden), hidden, tokens);
-    loom::kernel::launch<qwen_asr_enc_layernorm>(
-        loom::kernel::workload(tokens), hidden,
-        loom::command::base(ln2_w), loom::command::base(ln2_b), normed, tokens);
-    loom::kernel::launch<qwen_asr_enc_fc1>(
-        loom::kernel::workload(tokens), normed,
-        loom::command::base(fc1_w), loom::command::base(fc1_b), loom::command::base(fc1_w),
-        fc1, tokens);
-    loom::kernel::launch<qwen_asr_enc_fc2>(
-        loom::kernel::workload(tokens), fc1,
-        loom::command::base(fc2_w), loom::command::base(fc2_b),
-        loom::buffer::cast<const BFloat>(hidden), hidden, tokens);
+    auto hidden_const = loom::buffer::cast<const BFloat>(hidden);
+    auto q_w_base = loom::command::base(q_w);
+    auto q_b_base = loom::command::base(q_b);
+    auto k_w_base = loom::command::base(k_w);
+    auto k_b_base = loom::command::base(k_b);
+    auto v_w_base = loom::command::base(v_w);
+    auto v_b_base = loom::command::base(v_b);
+    auto o_w_base = loom::command::base(o_w);
+    auto o_b_base = loom::command::base(o_b);
+    auto fc1_w_base = loom::command::base(fc1_w);
+    auto fc1_b_base = loom::command::base(fc1_b);
+    auto fc2_w_base = loom::command::base(fc2_w);
+    auto fc2_b_base = loom::command::base(fc2_b);
+
+    loom::kernel::launch<qwen_asr_cmd_enc_layernorm>(
+        work, hidden_const, loom::command::base(ln1_w),
+        loom::command::base(ln1_b), normed);
+    auto normed_const = loom::buffer::cast<const BFloat>(normed);
+    loom::kernel::launch<qwen_asr_cmd_enc_q>(
+        work, normed_const, q_w_base, q_b_base, q_w_base, q);
+    loom::kernel::launch<qwen_asr_cmd_enc_k>(
+        work, normed_const, k_w_base, k_b_base, k_w_base, k);
+    loom::kernel::launch<qwen_asr_cmd_enc_v>(
+        work, normed_const, v_w_base, v_b_base, v_w_base, v);
+    loom::kernel::launch<qwen_asr_cmd_enc_attn_weights>(
+        work, q, k, attn_weights);
+    auto attn_weights_const = loom::buffer::cast<const float>(attn_weights);
+    loom::kernel::launch<qwen_asr_cmd_enc_attn_values>(
+        work, attn_weights_const, v, attn);
+    auto attn_const = loom::buffer::cast<const BFloat>(attn);
+    loom::kernel::launch<qwen_asr_cmd_enc_o>(
+        work, attn_const, o_w_base, o_b_base, hidden_const, hidden);
+    loom::kernel::launch<qwen_asr_cmd_enc_layernorm>(
+        work, hidden_const, loom::command::base(ln2_w),
+        loom::command::base(ln2_b), normed);
+    loom::kernel::launch<qwen_asr_cmd_enc_fc1>(
+        work, normed_const, fc1_w_base, fc1_b_base, fc1_w_base, fc1);
+    auto fc1_const = loom::buffer::cast<const BFloat>(fc1);
+    loom::kernel::launch<qwen_asr_cmd_enc_fc2>(
+        work, fc1_const, fc2_w_base, fc2_b_base, hidden_const, hidden);
   }
 
   auto ln_post_w = loom::command::parameter<loom::type::shape<1024>, const BFloat>(
@@ -226,15 +197,288 @@ void qwen_asr_encode(
   auto proj2_b = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
       parameters, "thinker.audio_tower.proj2.bias");
 
-  loom::kernel::launch<qwen_asr_enc_layernorm>(
-      loom::kernel::workload(tokens), hidden,
-      loom::command::base(ln_post_w), loom::command::base(ln_post_b), normed, tokens);
-  loom::kernel::launch<qwen_asr_proj1>(
-      loom::kernel::workload(tokens), normed,
-      loom::command::base(proj1_w), loom::command::base(proj1_b),
-      loom::command::base(proj1_w), hidden, tokens);
-  loom::kernel::launch<qwen_asr_proj2>(
-      loom::kernel::workload(tokens), hidden,
-      loom::command::base(proj2_w), loom::command::base(proj2_b),
-      loom::command::base(proj2_w), loom::buffer::cast<BFloat>(streams), tokens);
+  loom::kernel::launch<qwen_asr_cmd_enc_layernorm>(
+      work, loom::buffer::cast<const BFloat>(hidden),
+      loom::command::base(ln_post_w), loom::command::base(ln_post_b), normed);
+  auto proj1_w_base = loom::command::base(proj1_w);
+  auto proj1_b_base = loom::command::base(proj1_b);
+  auto proj2_w_base = loom::command::base(proj2_w);
+  auto proj2_b_base = loom::command::base(proj2_b);
+  loom::kernel::launch<qwen_asr_cmd_enc_proj1>(
+      work, loom::buffer::cast<const BFloat>(normed), proj1_w_base,
+      proj1_b_base, proj1_w_base, hidden);
+  loom::kernel::launch<qwen_asr_cmd_enc_proj2>(
+      work, loom::buffer::cast<const BFloat>(hidden), proj2_w_base,
+      proj2_b_base, proj2_w_base, loom::buffer::cast<BFloat>(streams));
+}
+
+// --- Decoder prefill stage ----------------------------------------------
+
+[[loom::command_program, loom::symbol("qwen_asr_prefill")]]
+void qwen_asr_prefill(
+    [[loom::launch]] loom::type::buffer<const unsigned char> parameters,
+    loom::type::buffer<unsigned char> work,
+    loom::type::buffer<unsigned char> requests,
+    loom::type::buffer<unsigned char> conditioning,
+    loom::type::buffer<unsigned char> streams,
+    loom::type::buffer<unsigned char> output) {
+  (void)requests;
+  (void)conditioning;
+  auto* hidden_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderDim});
+  auto hidden = loom::buffer::root(hidden_storage);
+  auto* normed_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderDim});
+  auto normed = loom::buffer::root(normed_storage);
+  auto* q_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderDim});
+  auto q_proj = loom::buffer::root(q_storage);
+  auto* qp_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderDim});
+  auto q_prepared = loom::buffer::root(qp_storage);
+  auto* attn_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderDim});
+  auto attn_out = loom::buffer::root(attn_storage);
+  auto* k_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderKvHeads * kDecoderHeadDim});
+  auto k_proj = loom::buffer::root(k_storage);
+  auto* v_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderKvHeads * kDecoderHeadDim});
+  auto v_proj = loom::buffer::root(v_storage);
+  auto* gate_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderFfn});
+  auto gate_buf = loom::buffer::root(gate_storage);
+  auto* up_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderFfn});
+  auto up_buf = loom::buffer::root(up_storage);
+  auto* fc_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderFfn});
+  auto fc_buf = loom::buffer::root(fc_storage);
+  auto* last_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderDim});
+  auto last_hidden = loom::buffer::root(last_storage);
+  auto* logits_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kVocabSize});
+  auto logits = loom::buffer::root(logits_storage);
+  auto* w_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderHeads * kContextCapacity});
+  auto attn_weights = loom::buffer::root(w_storage);
+
+  auto embed_w = loom::command::parameter<loom::type::shape<151936, 2048>, const BFloat>(
+      parameters, "thinker.model.embed_tokens.weight");
+  auto embed_base = loom::command::base(embed_w);
+  loom::kernel::launch<qwen_asr_dec_embed_prompt>(
+      work, streams, embed_base, hidden);
+
+  [[loom::unroll]] for (Index layer = Index{0}; layer < Index{kDecoderLayers};
+                        layer = layer + Index{1}) {
+    auto ln1 = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.input_layernorm.weight", layer);
+    auto qw = loom::command::parameter<loom::type::shape<2048, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.q_proj.weight", layer);
+    auto kw = loom::command::parameter<loom::type::shape<1024, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.k_proj.weight", layer);
+    auto vw = loom::command::parameter<loom::type::shape<1024, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.v_proj.weight", layer);
+    auto ow = loom::command::parameter<loom::type::shape<2048, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.o_proj.weight", layer);
+    auto qn = loom::command::parameter<loom::type::shape<128>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.q_norm.weight", layer);
+    auto kn = loom::command::parameter<loom::type::shape<128>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.k_norm.weight", layer);
+    auto ln2 = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.post_attention_layernorm.weight", layer);
+    auto gw = loom::command::parameter<loom::type::shape<6144, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.mlp.gate_proj.weight", layer);
+    auto uw = loom::command::parameter<loom::type::shape<6144, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.mlp.up_proj.weight", layer);
+    auto dw = loom::command::parameter<loom::type::shape<2048, 6144>, const BFloat>(
+        parameters, "thinker.model.layers.{}.mlp.down_proj.weight", layer);
+    Offset layer_offset = Offset{static_cast<unsigned long long>(kStreamKvOffsets)} +
+                          loom::index::scale(layer, Offset{static_cast<unsigned long long>(kStreamKvLayerBytes)});
+    auto hidden_const = loom::buffer::cast<const BFloat>(hidden);
+    auto q_w_base = loom::command::base(qw);
+    auto k_w_base = loom::command::base(kw);
+    auto v_w_base = loom::command::base(vw);
+    auto o_w_base = loom::command::base(ow);
+    auto g_w_base = loom::command::base(gw);
+    auto u_w_base = loom::command::base(uw);
+    auto d_w_base = loom::command::base(dw);
+
+    loom::kernel::launch<qwen_asr_cmd_dec_rmsnorm>(
+        work, hidden_const, loom::command::base(ln1), normed);
+    auto normed_const = loom::buffer::cast<const BFloat>(normed);
+    loom::kernel::launch<qwen_asr_cmd_dec_q>(
+        work, normed_const, q_w_base, q_w_base, q_w_base, q_proj);
+    loom::kernel::launch<qwen_asr_cmd_dec_k>(
+        work, normed_const, k_w_base, k_w_base, k_w_base, k_proj);
+    loom::kernel::launch<qwen_asr_cmd_dec_v>(
+        work, normed_const, v_w_base, v_w_base, v_w_base, v_proj);
+    loom::kernel::launch<qwen_asr_dec_q_prepare>(
+        work, q_proj, loom::command::base(qn), q_prepared);
+    loom::kernel::launch<qwen_asr_dec_kv_prepare>(
+        work, k_proj, v_proj, loom::command::base(kn), streams,
+        layer_offset);
+    loom::kernel::launch<qwen_asr_dec_attn_weights>(
+        work, q_prepared, streams, layer_offset, attn_weights);
+    loom::kernel::launch<qwen_asr_dec_attn_values>(
+        work, loom::buffer::cast<const float>(attn_weights), streams,
+        layer_offset, attn_out);
+    loom::kernel::launch<qwen_asr_cmd_dec_o>(
+        work, loom::buffer::cast<const BFloat>(attn_out), o_w_base,
+        o_w_base, hidden_const, hidden);
+    loom::kernel::launch<qwen_asr_cmd_dec_rmsnorm>(
+        work, hidden_const, loom::command::base(ln2), normed);
+    loom::kernel::launch<qwen_asr_cmd_dec_gate>(
+        work, normed_const, g_w_base, g_w_base, g_w_base, gate_buf);
+    loom::kernel::launch<qwen_asr_cmd_dec_up>(
+        work, normed_const, u_w_base, u_w_base, u_w_base, up_buf);
+    loom::kernel::launch<qwen_asr_dec_swiglu>(
+        work, loom::buffer::cast<const BFloat>(gate_buf),
+        loom::buffer::cast<const BFloat>(up_buf), fc_buf);
+    loom::kernel::launch<qwen_asr_cmd_dec_down>(
+        work, loom::buffer::cast<const BFloat>(fc_buf), d_w_base,
+        d_w_base, hidden_const, hidden);
+  }
+
+  auto final_norm = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+      parameters, "thinker.model.norm.weight");
+  loom::kernel::launch<qwen_asr_cmd_dec_rmsnorm>(
+      work, loom::buffer::cast<const BFloat>(hidden),
+      loom::command::base(final_norm), normed);
+  loom::kernel::launch<qwen_asr_dec_select_last>(
+      work, loom::buffer::cast<const BFloat>(normed), last_hidden);
+  loom::kernel::launch<qwen_asr_cmd_dec_lm_head>(
+      work, last_hidden, embed_base, embed_base, embed_base, logits);
+  loom::kernel::launch<qwen_asr_dec_argmax>(
+      logits, loom::buffer::cast<int>(output));
+}
+
+// --- Decoder single-token stage -----------------------------------------
+
+[[loom::command_program, loom::symbol("qwen_asr_decode")]]
+void qwen_asr_decode(
+    [[loom::launch]] loom::type::buffer<const unsigned char> parameters,
+    loom::type::buffer<unsigned char> work,
+    loom::type::buffer<unsigned char> requests,
+    loom::type::buffer<unsigned char> conditioning,
+    loom::type::buffer<unsigned char> streams,
+    loom::type::buffer<unsigned char> output) {
+  (void)requests;
+  (void)conditioning;
+  auto* hidden_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderDim});
+  auto hidden = loom::buffer::root(hidden_storage);
+  auto* normed_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderDim});
+  auto normed = loom::buffer::root(normed_storage);
+  auto* q_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderDim});
+  auto q_proj = loom::buffer::root(q_storage);
+  auto* qp_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderDim});
+  auto q_prepared = loom::buffer::root(qp_storage);
+  auto* attn_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderDim});
+  auto attn_out = loom::buffer::root(attn_storage);
+  auto* k_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderKvHeads * kDecoderHeadDim});
+  auto k_proj = loom::buffer::root(k_storage);
+  auto* v_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderKvHeads * kDecoderHeadDim});
+  auto v_proj = loom::buffer::root(v_storage);
+  auto* gate_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderFfn});
+  auto gate_buf = loom::buffer::root(gate_storage);
+  auto* up_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderFfn});
+  auto up_buf = loom::buffer::root(up_storage);
+  auto* fc_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kDecoderFfn});
+  auto fc_buf = loom::buffer::root(fc_storage);
+  auto* logits_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kVocabSize});
+  auto logits = loom::buffer::root(logits_storage);
+  auto* w_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{kDecoderHeads * kContextCapacity});
+  auto attn_weights = loom::buffer::root(w_storage);
+
+  auto embed_w = loom::command::parameter<loom::type::shape<151936, 2048>, const BFloat>(
+      parameters, "thinker.model.embed_tokens.weight");
+  auto embed_base = loom::command::base(embed_w);
+  loom::kernel::launch<qwen_asr_dec_embed_token>(
+      work, embed_base, hidden);
+
+  [[loom::unroll]] for (Index layer = Index{0}; layer < Index{kDecoderLayers};
+                        layer = layer + Index{1}) {
+    auto ln1 = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.input_layernorm.weight", layer);
+    auto qw = loom::command::parameter<loom::type::shape<2048, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.q_proj.weight", layer);
+    auto kw = loom::command::parameter<loom::type::shape<1024, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.k_proj.weight", layer);
+    auto vw = loom::command::parameter<loom::type::shape<1024, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.v_proj.weight", layer);
+    auto ow = loom::command::parameter<loom::type::shape<2048, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.o_proj.weight", layer);
+    auto qn = loom::command::parameter<loom::type::shape<128>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.q_norm.weight", layer);
+    auto kn = loom::command::parameter<loom::type::shape<128>, const BFloat>(
+        parameters, "thinker.model.layers.{}.self_attn.k_norm.weight", layer);
+    auto ln2 = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.post_attention_layernorm.weight", layer);
+    auto gw = loom::command::parameter<loom::type::shape<6144, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.mlp.gate_proj.weight", layer);
+    auto uw = loom::command::parameter<loom::type::shape<6144, 2048>, const BFloat>(
+        parameters, "thinker.model.layers.{}.mlp.up_proj.weight", layer);
+    auto dw = loom::command::parameter<loom::type::shape<2048, 6144>, const BFloat>(
+        parameters, "thinker.model.layers.{}.mlp.down_proj.weight", layer);
+    Offset layer_offset = Offset{static_cast<unsigned long long>(kStreamKvOffsets)} +
+                          loom::index::scale(layer, Offset{static_cast<unsigned long long>(kStreamKvLayerBytes)});
+    auto hidden_const = loom::buffer::cast<const BFloat>(hidden);
+    auto q_w_base = loom::command::base(qw);
+    auto k_w_base = loom::command::base(kw);
+    auto v_w_base = loom::command::base(vw);
+    auto o_w_base = loom::command::base(ow);
+    auto g_w_base = loom::command::base(gw);
+    auto u_w_base = loom::command::base(uw);
+    auto d_w_base = loom::command::base(dw);
+
+    loom::kernel::launch<qwen_asr_cmd_dec_rmsnorm>(
+        work, hidden_const, loom::command::base(ln1), normed);
+    auto normed_const = loom::buffer::cast<const BFloat>(normed);
+    loom::kernel::launch<qwen_asr_cmd_dec_q>(
+        work, normed_const, q_w_base, q_w_base, q_w_base, q_proj);
+    loom::kernel::launch<qwen_asr_cmd_dec_k>(
+        work, normed_const, k_w_base, k_w_base, k_w_base, k_proj);
+    loom::kernel::launch<qwen_asr_cmd_dec_v>(
+        work, normed_const, v_w_base, v_w_base, v_w_base, v_proj);
+    loom::kernel::launch<qwen_asr_dec_q_prepare>(
+        work, q_proj, loom::command::base(qn), q_prepared);
+    loom::kernel::launch<qwen_asr_dec_kv_prepare>(
+        work, k_proj, v_proj, loom::command::base(kn), streams,
+        layer_offset);
+    loom::kernel::launch<qwen_asr_dec_attn_weights>(
+        work, q_prepared, streams, layer_offset, attn_weights);
+    loom::kernel::launch<qwen_asr_dec_attn_values>(
+        work, loom::buffer::cast<const float>(attn_weights), streams,
+        layer_offset, attn_out);
+    loom::kernel::launch<qwen_asr_cmd_dec_o>(
+        work, loom::buffer::cast<const BFloat>(attn_out), o_w_base,
+        o_w_base, hidden_const, hidden);
+    loom::kernel::launch<qwen_asr_cmd_dec_rmsnorm>(
+        work, hidden_const, loom::command::base(ln2), normed);
+    loom::kernel::launch<qwen_asr_cmd_dec_gate>(
+        work, normed_const, g_w_base, g_w_base, g_w_base, gate_buf);
+    loom::kernel::launch<qwen_asr_cmd_dec_up>(
+        work, normed_const, u_w_base, u_w_base, u_w_base, up_buf);
+    loom::kernel::launch<qwen_asr_dec_swiglu>(
+        work, loom::buffer::cast<const BFloat>(gate_buf),
+        loom::buffer::cast<const BFloat>(up_buf), fc_buf);
+    loom::kernel::launch<qwen_asr_cmd_dec_down>(
+        work, loom::buffer::cast<const BFloat>(fc_buf), d_w_base,
+        d_w_base, hidden_const, hidden);
+  }
+
+  auto final_norm = loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+      parameters, "thinker.model.norm.weight");
+  loom::kernel::launch<qwen_asr_cmd_dec_rmsnorm>(
+      work, loom::buffer::cast<const BFloat>(hidden),
+      loom::command::base(final_norm), normed);
+  loom::kernel::launch<qwen_asr_cmd_dec_lm_head>(
+      work, loom::buffer::cast<const BFloat>(normed), embed_base,
+      embed_base, embed_base, logits);
+  loom::kernel::launch<qwen_asr_dec_argmax>(
+      logits, loom::buffer::cast<int>(output));
+}
+
+[[loom::command_program, loom::symbol("qwen_asr_finalize")]]
+void qwen_asr_finalize(
+    [[loom::launch]] loom::type::buffer<const unsigned char> parameters,
+    loom::type::buffer<unsigned char> work,
+    loom::type::buffer<unsigned char> requests,
+    loom::type::buffer<unsigned char> conditioning,
+    loom::type::buffer<unsigned char> streams,
+    loom::type::buffer<unsigned char> output) {
+  auto final_norm =
+      loom::command::parameter<loom::type::shape<2048>, const BFloat>(
+          parameters, "thinker.model.norm.weight");
+  loom::kernel::launch<qwen_asr_cmd_finalize>(
+      work, requests, conditioning, streams, output,
+      loom::command::base(final_norm));
 }

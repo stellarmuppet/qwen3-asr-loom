@@ -34,6 +34,9 @@
           "data": [
             {
               "path": "program/service/recognition/service.h"
+            },
+            {
+              "path": "program/model/weights.loom"
             }
           ]
         },
@@ -49,33 +52,15 @@
       ],
       "libraries": [
         {
-          "path": "program/model/audio.cxx",
-          "format": "cxx",
-          "data": [
-            {
-              "path": "program/model/model.h"
-            },
-            {
-              "path": "program/model/model_math.h"
-            }
-          ]
-        },
-        {
-          "path": "program/model/decoder.cxx",
-          "format": "cxx",
-          "data": [
-            {
-              "path": "program/model/model.h"
-            },
-            {
-              "path": "program/model/model_math.h"
-            }
-          ]
-        },
-        {
           "path": "program/model/commands.cxx",
           "format": "cxx",
           "data": [
+            {
+              "path": "program/model/audio.cxx"
+            },
+            {
+              "path": "program/model/decoder.cxx"
+            },
             {
               "path": "program/model/model.h"
             },
@@ -152,6 +137,11 @@
       "memory": {
         "weights_bytes": 4076193080,
         "workload": "Resident BF16 parameters with tied embedding/lm_head (one 622 MB matrix), rounded from checkpoint tensor bytes. Request state, KV cache, workspace, tokenizer, compiler, and driver overhead excluded."
+      },
+      "request": {
+        "language": "English",
+        "prompt": "",
+        "response_format": "json"
       }
     },
     "cpu": {
@@ -164,6 +154,11 @@
       "memory": {
         "weights_bytes": 4076193080,
         "workload": "Same BF16 parameters as default; CPU task-device execution with fixed pool backing."
+      },
+      "request": {
+        "language": "English",
+        "prompt": "",
+        "response_format": "json"
       }
     }
   }

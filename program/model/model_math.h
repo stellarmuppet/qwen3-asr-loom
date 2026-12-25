@@ -25,31 +25,39 @@ using Float8 = float __attribute__((ext_vector_type(8)));
 using BFloat4 = std::bfloat16_t __attribute__((ext_vector_type(4)));
 using BFloat8 = std::bfloat16_t __attribute__((ext_vector_type(8)));
 
+
+// Config helpers must expand directly inside each kernel configuration
+// function. Command-program preparation requires exact constant workgroup
+// counts; kernels grid-stride over their dynamic task domains.
+#define QWEN_ASR_LAUNCH_1024() \
+  unsigned wg = loom::target::subgroup::size(); \
+  return {{1024u, 1u, 1u}, {wg, 1u, 1u}};
+
 // Portable launch geometry: on AMDGPU each workgroup is one subgroup
 // (32 lanes); on x86 the task device executes one invocation per workgroup.
 // Both targets use the same grid-stride kernel bodies.
-template <class Workload>
-[[loom::inline]] loom::kernel::configuration portable_grid(Workload total) {
+[[loom::inline]] loom::kernel::configuration portable_grid(Index total) {
   unsigned wg = loom::target::subgroup::size();
-  long long width = static_cast<long long>(wg);
-  long long count = static_cast<long long>(total);
-  long long groups = (count + width - 1) / width;
-  if (groups < 1) {
-    groups = 1;
-  }
-  return {{static_cast<unsigned>(groups), 1u, 1u}, {wg, 1u, 1u}};
+  Index width = loom::index::cast(wg);
+  Index count = total;
+  Index groups = (count + width - Index{1}) / width;
+  Index bounded = loom::index::max(groups, Index{1});
+  return {{loom::index::cast<unsigned>(bounded), 1u, 1u}, {wg, 1u, 1u}};
 }
 
 // One workgroup per logical task (workgroup.id is the task index); lanes
 // within the workgroup cooperate on that task.
-template <class Workload>
-[[loom::inline]] loom::kernel::configuration portable_task_grid(Workload total) {
+[[loom::inline]] loom::kernel::configuration portable_task_grid(Index total) {
   unsigned wg = loom::target::subgroup::size();
-  long long count = static_cast<long long>(total);
-  if (count < 1) {
-    count = 1;
-  }
-  return {{static_cast<unsigned>(count), 1u, 1u}, {wg, 1u, 1u}};
+  Index count = total;
+  Index bounded = loom::index::max(count, Index{1});
+  return {{loom::index::cast<unsigned>(bounded), 1u, 1u}, {wg, 1u, 1u}};
+}
+
+[[loom::inline]] int work_word(loom::type::buffer<unsigned char> work, int word) {
+  auto header = loom::buffer::view<16>(loom::buffer::cast<int>(work),
+                                       Offset{kWorkHeaderOffset}, {});
+  return loom::view::load(header, Index{word});
 }
 
 [[loom::inline]] Index grid_index() {

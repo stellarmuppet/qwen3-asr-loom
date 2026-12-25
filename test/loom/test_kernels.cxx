@@ -72,6 +72,44 @@ void test_linear_posemb(loom::type::buffer<const BFloat> input,
   test_linear_tokens<4, 3, false, 3>(input, weight, bias, aux, output, tokens);
 }
 
+[[loom::kernel(config_linear<16, 256, true, 0>),
+  loom::symbol("test_linear_tile_plain")]]
+void test_linear_tile_plain(loom::type::buffer<const BFloat> input,
+                            loom::type::buffer<const BFloat> weight,
+                            loom::type::buffer<const BFloat> bias,
+                            loom::type::buffer<const BFloat> aux,
+                            loom::type::buffer<BFloat> output, Index tokens) {
+  test_linear_tokens<16, 256, true, 0>(input, weight, bias, aux, output, tokens);
+}
+
+[[loom::kernel(config_linear<16, 256, true, 1>),
+  loom::symbol("test_linear_tile_gelu")]]
+void test_linear_tile_gelu(loom::type::buffer<const BFloat> input,
+                           loom::type::buffer<const BFloat> weight,
+                           loom::type::buffer<const BFloat> bias,
+                           loom::type::buffer<const BFloat> aux,
+                           loom::type::buffer<BFloat> output, Index tokens) {
+  test_linear_tokens<16, 256, true, 1>(input, weight, bias, aux, output, tokens);
+}
+
+[[loom::kernel(config_linear<16, 256, true, 2>),
+  loom::symbol("test_linear_tile_residual")]]
+void test_linear_tile_residual(loom::type::buffer<const BFloat> input,
+                               loom::type::buffer<const BFloat> weight,
+                               loom::type::buffer<const BFloat> bias,
+                               loom::type::buffer<const BFloat> aux,
+                               loom::type::buffer<BFloat> output, Index tokens) {
+  test_linear_tokens<16, 256, true, 2>(input, weight, bias, aux, output, tokens);
+}
+
+[[loom::kernel(config_layernorm<1024>), loom::symbol("test_layernorm_wide")]]
+void test_layernorm_wide(loom::type::buffer<const BFloat> input,
+                         loom::type::buffer<const BFloat> weight,
+                         loom::type::buffer<const BFloat> bias,
+                         loom::type::buffer<BFloat> output, Index tokens) {
+  layernorm_body<1024>(input, weight, bias, output, tokens);
+}
+
 [[loom::kernel(config_layernorm<8>), loom::symbol("test_layernorm_small")]]
 void test_layernorm_small(loom::type::buffer<const BFloat> input,
                           loom::type::buffer<const BFloat> weight,

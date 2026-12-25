@@ -47,6 +47,8 @@ void qwen_asr_encode(
   auto conv3 = loom::buffer::root(conv3_storage);
   auto* conv3_packed_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxAudioTokens * 7680});
   auto conv3_packed = loom::buffer::root(conv3_packed_storage);
+  auto* im2col_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxChunks * 32 * 25 * kConvHidden * 9});
+  auto im2col = loom::buffer::root(im2col_storage);
   auto* hidden_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxAudioTokens * kEncoderDim});
   auto hidden = loom::buffer::root(hidden_storage);
   auto* normed_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kMaxAudioTokens * kEncoderDim});
@@ -91,12 +93,15 @@ void qwen_asr_encode(
   loom::kernel::launch<qwen_asr_cmd_conv1>(
       work, mel_bf16, loom::command::base(conv1_w),
       loom::command::base(conv1_b), conv1);
-  loom::kernel::launch<qwen_asr_cmd_conv2>(
-      work, conv1, loom::command::base(conv2_w),
-      loom::command::base(conv2_b), conv2);
-  loom::kernel::launch<qwen_asr_cmd_conv3>(
-      work, conv2, loom::command::base(conv3_w),
-      loom::command::base(conv3_b), conv3);
+  loom::kernel::launch<qwen_asr_cmd_conv2_im2col>(work, conv1, im2col);
+  loom::kernel::launch<qwen_asr_cmd_conv2_gemm>(
+      work, loom::buffer::cast<const BFloat>(im2col),
+      loom::command::base(conv2_w), loom::command::base(conv2_b), conv2);
+  loom::kernel::launch<qwen_asr_cmd_conv3_im2col>(
+      work, loom::buffer::cast<const BFloat>(conv2), im2col);
+  loom::kernel::launch<qwen_asr_cmd_conv3_gemm>(
+      work, loom::buffer::cast<const BFloat>(im2col),
+      loom::command::base(conv3_w), loom::command::base(conv3_b), conv3);
   loom::kernel::launch<qwen_asr_cmd_conv3_pack>(work, conv3, conv3_packed);
 
   auto conv_out_w = loom::command::parameter<
@@ -248,6 +253,10 @@ void qwen_asr_prefill(
   auto last_hidden = loom::buffer::root(last_storage);
   auto* logits_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kVocabSize});
   auto logits = loom::buffer::root(logits_storage);
+  auto* argmax_v_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{1024});
+  auto argmax_values = loom::buffer::root(argmax_v_storage);
+  auto* argmax_i_storage = loom::buffer::alloca<int, loom::memory_space::global, 256>(Index{1024});
+  auto argmax_indices = loom::buffer::root(argmax_i_storage);
   auto* w_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{kContextCapacity * kDecoderHeads * kContextCapacity});
   auto attn_weights = loom::buffer::root(w_storage);
 
@@ -337,8 +346,12 @@ void qwen_asr_prefill(
       work, loom::buffer::cast<const BFloat>(normed), last_hidden);
   loom::kernel::launch<qwen_asr_cmd_dec_lm_head>(
       work, last_hidden, embed_base, embed_base, embed_base, logits);
+  loom::kernel::launch<qwen_asr_dec_argmax_partial>(
+      loom::buffer::cast<const BFloat>(logits), argmax_values, argmax_indices);
   loom::kernel::launch<qwen_asr_dec_argmax>(
-      logits, loom::buffer::cast<int>(output));
+      loom::buffer::cast<const float>(argmax_values),
+      loom::buffer::cast<const int>(argmax_indices),
+      loom::buffer::cast<int>(output));
 }
 
 // --- Decoder single-token stage -----------------------------------------
@@ -375,6 +388,19 @@ void qwen_asr_decode(
   auto fc_buf = loom::buffer::root(fc_storage);
   auto* logits_storage = loom::buffer::alloca<BFloat, loom::memory_space::global, 256>(Index{kVocabSize});
   auto logits = loom::buffer::root(logits_storage);
+  auto* argmax_v_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{1024});
+  auto argmax_values = loom::buffer::root(argmax_v_storage);
+  auto* argmax_i_storage = loom::buffer::alloca<int, loom::memory_space::global, 256>(Index{1024});
+  auto argmax_indices = loom::buffer::root(argmax_i_storage);
+  auto* attn_partial_out_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(
+      Index{kDecoderHeads * kDecoderAttnBlocks * kDecoderHeadDim});
+  auto attn_partial_out = loom::buffer::root(attn_partial_out_storage);
+  auto* attn_partial_max_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(
+      Index{kDecoderHeads * kDecoderAttnBlocks});
+  auto attn_partial_max = loom::buffer::root(attn_partial_max_storage);
+  auto* attn_partial_sum_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(
+      Index{kDecoderHeads * kDecoderAttnBlocks});
+  auto attn_partial_sum = loom::buffer::root(attn_partial_sum_storage);
   auto* w_storage = loom::buffer::alloca<float, loom::memory_space::global, 256>(Index{kDecoderHeads * kContextCapacity});
   auto attn_weights = loom::buffer::root(w_storage);
 
@@ -433,11 +459,13 @@ void qwen_asr_decode(
     loom::kernel::launch<qwen_asr_dec_kv_prepare>(
         work, k_proj, v_proj, loom::command::base(kn), streams,
         layer_offset);
-    loom::kernel::launch<qwen_asr_dec_attn_weights>(
-        work, q_prepared, streams, layer_offset, attn_weights);
-    loom::kernel::launch<qwen_asr_dec_attn_values>(
-        work, loom::buffer::cast<const float>(attn_weights), streams,
-        layer_offset, attn_out);
+    loom::kernel::launch<qwen_asr_dec_decode_attn_stage1>(
+        work, loom::buffer::cast<const BFloat>(q_prepared), streams,
+        layer_offset, attn_partial_out, attn_partial_max, attn_partial_sum,
+        attn_weights);
+    loom::kernel::launch<qwen_asr_dec_decode_attn_stage2>(
+        work, streams, layer_offset, attn_partial_out, attn_partial_max,
+        attn_partial_sum, attn_weights, attn_out);
     loom::kernel::launch<qwen_asr_cmd_dec_o>(
         work, loom::buffer::cast<const BFloat>(attn_out), o_w_base,
         o_w_base, hidden_const, hidden);
@@ -463,8 +491,12 @@ void qwen_asr_decode(
   loom::kernel::launch<qwen_asr_cmd_dec_lm_head>(
       work, loom::buffer::cast<const BFloat>(normed), embed_base,
       embed_base, embed_base, logits);
+  loom::kernel::launch<qwen_asr_dec_argmax_partial>(
+      loom::buffer::cast<const BFloat>(logits), argmax_values, argmax_indices);
   loom::kernel::launch<qwen_asr_dec_argmax>(
-      logits, loom::buffer::cast<int>(output));
+      loom::buffer::cast<const float>(argmax_values),
+      loom::buffer::cast<const int>(argmax_indices),
+      loom::buffer::cast<int>(output));
 }
 
 [[loom::command_program, loom::symbol("qwen_asr_finalize")]]

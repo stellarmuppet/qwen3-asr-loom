@@ -7,9 +7,6 @@ kernel.decl @qwen_asr_enc_layernorm(%tokens: index) launch(%input: buffer, %weig
 kernel.decl @qwen_asr_enc_fc1(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @qwen_asr_enc_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %weights: buffer, %tokens: index)
 kernel.decl @qwen_asr_dec_rmsnorm(%tokens: index) launch(%input: buffer, %weight: buffer, %output: buffer, %tokens: index)
-kernel.decl @qwen_asr_dec_q(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
-kernel.decl @qwen_asr_dec_gate(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
-kernel.decl @qwen_asr_dec_down(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 
 check.case public @bench_fbank_power {
   %pcm = check.generate.fill value(0.125) : tensor<480000xf32>
@@ -97,3 +94,82 @@ check.benchmark<@bench_dec_rmsnorm> @dec_rmsnorm_408
 check.benchmark<@bench_dec_q> @dec_q_408
 check.benchmark<@bench_dec_gate> @dec_gate_408
 check.benchmark<@bench_dec_down> @dec_down_408
+
+// --- Decode (single-token) linear projections and encoder conv baseline ---
+
+kernel.decl @qwen_asr_conv2_im2col(%chunks: index) launch(%input: buffer, %patches: buffer, %chunks: index)
+kernel.decl @qwen_asr_conv2_gemm(%chunks: index) launch(%patches: buffer, %weight: buffer, %bias: buffer, %output: buffer, %chunks: index)
+kernel.decl @qwen_asr_conv3_im2col(%chunks: index) launch(%input: buffer, %patches: buffer, %chunks: index)
+kernel.decl @qwen_asr_conv3_gemm(%chunks: index) launch(%patches: buffer, %weight: buffer, %bias: buffer, %output: buffer, %chunks: index)
+kernel.decl @qwen_asr_dec_q(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @qwen_asr_dec_gate(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @qwen_asr_dec_down(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @qwen_asr_dec_lm_head(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+
+check.case public @bench_conv2_8s {
+  %input = check.generate.fill value(0.1) : tensor<8x480x64x50xbf16>
+  %patches = check.generate.fill value(0.0) : tensor<6400x4320xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<480x480x3x3xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<480xbf16>
+  %output = check.generate.fill value(0.0) : tensor<8x480x32x25xbf16>
+  %chunks = check.literal value(8) : index
+  kernel.launch @qwen_asr_conv2_im2col[%chunks](%input, %patches, %chunks) : [index](tensor<8x480x64x50xbf16>, tensor<6400x4320xbf16>, index)
+  kernel.launch @qwen_asr_conv2_gemm[%chunks](%patches, %weight, %bias, %output, %chunks) : [index](tensor<6400x4320xbf16>, tensor<480x480x3x3xbf16>, tensor<480xbf16>, tensor<8x480x32x25xbf16>, index)
+  check.return
+}
+
+check.case public @bench_conv3_8s {
+  %input = check.generate.fill value(0.1) : tensor<8x480x32x25xbf16>
+  %patches = check.generate.fill value(0.0) : tensor<1664x4320xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<480x480x3x3xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<480xbf16>
+  %output = check.generate.fill value(0.0) : tensor<8x480x16x13xbf16>
+  %chunks = check.literal value(8) : index
+  kernel.launch @qwen_asr_conv3_im2col[%chunks](%input, %patches, %chunks) : [index](tensor<8x480x32x25xbf16>, tensor<1664x4320xbf16>, index)
+  kernel.launch @qwen_asr_conv3_gemm[%chunks](%patches, %weight, %bias, %output, %chunks) : [index](tensor<1664x4320xbf16>, tensor<480x480x3x3xbf16>, tensor<480xbf16>, tensor<8x480x16x13xbf16>, index)
+  check.return
+}
+
+check.case public @bench_dec_q_1 {
+  %tokens = check.literal value(1) : index
+  %input = check.generate.fill value(0.1) : tensor<1x2048xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<2048x2048xbf16>
+  %output = check.generate.fill value(0.0) : tensor<1x2048xbf16>
+  kernel.launch @qwen_asr_dec_q[%tokens](%input, %weight, %weight, %weight, %output, %tokens) : [index](tensor<1x2048xbf16>, tensor<2048x2048xbf16>, tensor<2048x2048xbf16>, tensor<2048x2048xbf16>, tensor<1x2048xbf16>, index)
+  check.return
+}
+
+check.case public @bench_dec_gate_1 {
+  %tokens = check.literal value(1) : index
+  %input = check.generate.fill value(0.1) : tensor<1x2048xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<6144x2048xbf16>
+  %output = check.generate.fill value(0.0) : tensor<1x6144xbf16>
+  kernel.launch @qwen_asr_dec_gate[%tokens](%input, %weight, %weight, %weight, %output, %tokens) : [index](tensor<1x2048xbf16>, tensor<6144x2048xbf16>, tensor<6144x2048xbf16>, tensor<6144x2048xbf16>, tensor<1x6144xbf16>, index)
+  check.return
+}
+
+check.case public @bench_dec_down_1 {
+  %tokens = check.literal value(1) : index
+  %input = check.generate.fill value(0.1) : tensor<1x6144xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<2048x6144xbf16>
+  %aux = check.generate.fill value(0.1) : tensor<1x2048xbf16>
+  %output = check.generate.fill value(0.0) : tensor<1x2048xbf16>
+  kernel.launch @qwen_asr_dec_down[%tokens](%input, %weight, %weight, %aux, %output, %tokens) : [index](tensor<1x6144xbf16>, tensor<2048x6144xbf16>, tensor<2048x6144xbf16>, tensor<1x2048xbf16>, tensor<1x2048xbf16>, index)
+  check.return
+}
+
+check.case public @bench_dec_lm_head_1 {
+  %tokens = check.literal value(1) : index
+  %input = check.generate.fill value(0.1) : tensor<1x2048xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<151936x2048xbf16>
+  %output = check.generate.fill value(0.0) : tensor<1x151936xbf16>
+  kernel.launch @qwen_asr_dec_lm_head[%tokens](%input, %weight, %weight, %weight, %output, %tokens) : [index](tensor<1x2048xbf16>, tensor<151936x2048xbf16>, tensor<151936x2048xbf16>, tensor<151936x2048xbf16>, tensor<1x151936xbf16>, index)
+  check.return
+}
+
+check.benchmark<@bench_conv2_8s> @conv2_8s
+check.benchmark<@bench_conv3_8s> @conv3_8s
+check.benchmark<@bench_dec_q_1> @dec_q_1
+check.benchmark<@bench_dec_gate_1> @dec_gate_1
+check.benchmark<@bench_dec_down_1> @dec_down_1
+check.benchmark<@bench_dec_lm_head_1> @dec_lm_head_1

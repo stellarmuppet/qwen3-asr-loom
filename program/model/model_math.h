@@ -9,11 +9,13 @@
 #include "model.h"
 
 #include <loomcxx/buffer.h>
+#include <loomcxx/fragment.h>
 #include <loomcxx/index.h>
 #include <loomcxx/kernel.h>
 #include <loomcxx/numeric.h>
 #include <loomcxx/scalar.h>
 #include <loomcxx/target.h>
+#include <loomcxx/target/amdgpu.h>
 #include <loomcxx/vector.h>
 #include <loomcxx/view.h>
 
@@ -24,6 +26,11 @@ using Float4 = float __attribute__((ext_vector_type(4)));
 using Float8 = float __attribute__((ext_vector_type(8)));
 using BFloat4 = std::bfloat16_t __attribute__((ext_vector_type(4)));
 using BFloat8 = std::bfloat16_t __attribute__((ext_vector_type(8)));
+using BFloat16 = std::bfloat16_t __attribute__((ext_vector_type(16)));
+
+// Native wave32 matrix/flash paths select only on the validated AMDGPU target;
+// other targets (x86 CPU, experimental Vulkan) use the portable fallbacks.
+constexpr loom::amdgpu::target qwen_asr_gfx11_target{.kind = "gfx11-generic"};
 
 
 // Config helpers must expand directly inside each kernel configuration

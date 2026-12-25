@@ -372,9 +372,12 @@ logic error. Full zh transcripts match exactly.
 
 - CPU `--sanitizer=access` and `x86:scalar` target baseline are blocked by
   compiler/backend limitations above (documented, not worked around).
-- No `loom-fetch`-materialized remote card test was run here; local serving
-  used git-ignored symlinks for weights/tokenizer and `model.json` origin
-  metadata. `loom-fetch` asset locking remains for the handoff step.
+- Local direct serving used git-ignored symlinks for weights/tokenizer next
+  to `model.json`. An offline `loom-fetch model.json --preset=default
+  --offline --no-lock --origin=checkpoint=<local snapshot> --origin=tokenizer=<local -hf snapshot> --output=scratch/fetched`
+  materialized a standalone card (12 files) and that copied card passed
+  `test/smoke_asr.py` on GPU; network-fetch and lockfile publication were not
+  exercised.
 - v0 is full-context cold decode; no half-streaming cache, no activity,
   timestamps, or diarization yet. Offline reference fixture generation is
   CPU-only and not part of the package runtime.

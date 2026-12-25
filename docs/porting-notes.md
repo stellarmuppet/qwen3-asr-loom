@@ -220,7 +220,33 @@
 
 ## Validation record
 
-(To be filled as each bead completes.)
+### 2026-12-24, audio front end + AuT encoder + projector kernels (in progress)
+
+- Front end (`qwen_asr_mel_tables`, `qwen_asr_posemb`, `qwen_asr_fbank_*`)
+  checked against Hugging Face `Qwen3ASRFeatureExtractor` on synthetic 1.0 s
+  and 1.5 s (partial chunk) waveforms: 2 cases pass on `amdgpu://1`
+  (`amdgpu:gfx11-generic`) and `--device=task` (`x86:avx2`) with
+  atol/rtol 0.002 on the normalized F32 log-mel.
+- Template bodies (`conv2d`, BF16 linear with bias/GELU/residual/posemb
+  epilogues, LayerNorm) and windowed encoder attention (104-token windows,
+  including a 105-token two-window boundary) checked against PyTorch BF16/F32
+  references: 6 cases pass on both targets.
+- Production-shape reference checks with actual checkpoint tensors (scratch
+  fixtures, not committed): conv1/conv2/conv3 chain, conv3 packing,
+  conv_out + sinusoidal positions, encoder layer 0 (all 24 layers share the
+  same kernels with different parameter keys), ln_post, and projector pass on
+  both `amdgpu://1` and `--device=task` within BF16 tolerance (conv1 max diff
+  1.5e-5; conv3 one-ulp differences; layer0/projector within 0.05).
+- Compile: all 23 audio kernels compile for `amdgpu:gfx11-generic` and
+  `x86:avx2` with 0 warnings / 0 errors (summary compile reports verified).
+- Access sanitizer: `encoder_kernels_test.loom` passes with
+  `--sanitizer=access` on `amdgpu://1`; the task HAL backend currently
+  rejects sanitizer feature flags 0x3 (recorded limitation, not a kernel
+  failure). `x86:scalar` currently fails scalar float legalization
+  (`LOWERING/034` missing target math policy) and is recorded as the scalar
+  baseline compiler gap; `x86:avx2` is the CPU target validated here.
+- Kernel-level isolated benchmarks: recorded in the bead 2/4 notes once the
+  full model is wired (see below).
 
 ## Remaining limits
 

@@ -1,0 +1,161 @@
+// Small-shape numeric checks for the production template bodies (conv2d,
+// BF16 linear epilogues, LayerNorm) and the encoder windowed attention
+// kernels against independent PyTorch BF16/F32 references.
+
+kernel.decl @qwen_asr_cast_bf16(%count: index) launch(%input: buffer, %output: buffer, %count: index)
+kernel.decl @test_conv_small(%chunks: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %chunks: index)
+kernel.decl @test_linear_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_gelu(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_residual(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_posemb(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_layernorm_small(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
+kernel.decl @qwen_asr_enc_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %weights: buffer, %tokens: index)
+kernel.decl @qwen_asr_enc_attn_values(%tokens: index) launch(%weights: buffer, %v: buffer, %output: buffer, %tokens: index)
+
+check.case public @conv_small_numeric {
+  %x_f = check.file.read.npy path("fixtures/conv_small_input.npy") : tensor<2x2x8x10xf32>
+  %w_f = check.file.read.npy path("fixtures/conv_small_weight.npy") : tensor<3x2x3x3xf32>
+  %b_f = check.file.read.npy path("fixtures/conv_small_bias.npy") : tensor<3xf32>
+  %e_f = check.file.read.npy path("fixtures/conv_small_expected.npy") : tensor<2x3x4x5xf32>
+  %x = check.generate.fill value(0.0) : tensor<2x2x8x10xbf16>
+  %w = check.generate.fill value(0.0) : tensor<3x2x3x3xbf16>
+  %b = check.generate.fill value(0.0) : tensor<3xbf16>
+  %out = check.generate.fill value(0.0) : tensor<2x3x4x5xbf16>
+  %exp = check.generate.fill value(0.0) : tensor<2x3x4x5xbf16>
+  %c320 = check.literal value(320) : index
+  %c54 = check.literal value(54) : index
+  %c3 = check.literal value(3) : index
+  %c120 = check.literal value(120) : index
+  %chunks = check.literal value(2) : index
+  kernel.launch @qwen_asr_cast_bf16[%c320](%x_f, %x, %c320) : [index](tensor<2x2x8x10xf32>, tensor<2x2x8x10xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c54](%w_f, %w, %c54) : [index](tensor<3x2x3x3xf32>, tensor<3x2x3x3xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c3](%b_f, %b, %c3) : [index](tensor<3xf32>, tensor<3xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c120](%e_f, %exp, %c120) : [index](tensor<2x3x4x5xf32>, tensor<2x3x4x5xbf16>, index)
+  kernel.launch @test_conv_small[%chunks](%x, %w, %b, %out, %chunks) : [index](tensor<2x2x8x10xbf16>, tensor<3x2x3x3xbf16>, tensor<3xbf16>, tensor<2x3x4x5xbf16>, index)
+  check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<2x3x4x5xbf16>, tensor<2x3x4x5xbf16>
+  check.return
+}
+
+check.case public @linear_plain_numeric {
+  %x_f = check.file.read.npy path("fixtures/linear_small_input.npy") : tensor<5x9xf32>
+  %w_f = check.file.read.npy path("fixtures/linear_small_weight.npy") : tensor<7x9xf32>
+  %b_f = check.file.read.npy path("fixtures/linear_small_bias.npy") : tensor<7xf32>
+  %a_f = check.file.read.npy path("fixtures/linear_small_aux.npy") : tensor<5x7xf32>
+  %e_f = check.file.read.npy path("fixtures/linear_small_expected_plain.npy") : tensor<5x7xf32>
+  %x = check.generate.fill value(0.0) : tensor<5x9xbf16>
+  %w = check.generate.fill value(0.0) : tensor<7x9xbf16>
+  %b = check.generate.fill value(0.0) : tensor<7xbf16>
+  %a = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %out = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %exp = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %c45 = check.literal value(45) : index
+  %c63 = check.literal value(63) : index
+  %c7 = check.literal value(7) : index
+  %c35 = check.literal value(35) : index
+  %tokens = check.literal value(5) : index
+  kernel.launch @qwen_asr_cast_bf16[%c45](%x_f, %x, %c45) : [index](tensor<5x9xf32>, tensor<5x9xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c63](%w_f, %w, %c63) : [index](tensor<7x9xf32>, tensor<7x9xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c7](%b_f, %b, %c7) : [index](tensor<7xf32>, tensor<7xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c35](%a_f, %a, %c35) : [index](tensor<5x7xf32>, tensor<5x7xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c35](%e_f, %exp, %c35) : [index](tensor<5x7xf32>, tensor<5x7xbf16>, index)
+  kernel.launch @test_linear_plain[%tokens](%x, %w, %b, %a, %out, %tokens) : [index](tensor<5x9xbf16>, tensor<7x9xbf16>, tensor<7xbf16>, tensor<5x7xbf16>, tensor<5x7xbf16>, index)
+  check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<5x7xbf16>, tensor<5x7xbf16>
+  %out_g = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %exp_g = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %eg_f = check.file.read.npy path("fixtures/linear_small_expected_gelu.npy") : tensor<5x7xf32>
+  kernel.launch @qwen_asr_cast_bf16[%c35](%eg_f, %exp_g, %c35) : [index](tensor<5x7xf32>, tensor<5x7xbf16>, index)
+  kernel.launch @test_linear_gelu[%tokens](%x, %w, %b, %a, %out_g, %tokens) : [index](tensor<5x9xbf16>, tensor<7x9xbf16>, tensor<7xbf16>, tensor<5x7xbf16>, tensor<5x7xbf16>, index)
+  check.expect.approximate actual(%out_g) expected(%exp_g) atol(0.02) rtol(0.02) nan(different) : tensor<5x7xbf16>, tensor<5x7xbf16>
+  %out_r = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %exp_r = check.generate.fill value(0.0) : tensor<5x7xbf16>
+  %er_f = check.file.read.npy path("fixtures/linear_small_expected_residual.npy") : tensor<5x7xf32>
+  kernel.launch @qwen_asr_cast_bf16[%c35](%er_f, %exp_r, %c35) : [index](tensor<5x7xf32>, tensor<5x7xbf16>, index)
+  kernel.launch @test_linear_residual[%tokens](%x, %w, %b, %a, %out_r, %tokens) : [index](tensor<5x9xbf16>, tensor<7x9xbf16>, tensor<7xbf16>, tensor<5x7xbf16>, tensor<5x7xbf16>, index)
+  check.expect.approximate actual(%out_r) expected(%exp_r) atol(0.02) rtol(0.02) nan(different) : tensor<5x7xbf16>, tensor<5x7xbf16>
+  check.return
+}
+
+check.case public @linear_posemb_numeric {
+  %x_f = check.file.read.npy path("fixtures/linear_posemb_input.npy") : tensor<5x3xf32>
+  %w_f = check.file.read.npy path("fixtures/linear_posemb_weight.npy") : tensor<4x3xf32>
+  %p_f = check.file.read.npy path("fixtures/linear_posemb_aux.npy") : tensor<13x4xf32>
+  %e_f = check.file.read.npy path("fixtures/linear_posemb_expected.npy") : tensor<5x4xf32>
+  %x = check.generate.fill value(0.0) : tensor<5x3xbf16>
+  %w = check.generate.fill value(0.0) : tensor<4x3xbf16>
+  %p = check.generate.fill value(0.0) : tensor<13x4xbf16>
+  %out = check.generate.fill value(0.0) : tensor<5x4xbf16>
+  %exp = check.generate.fill value(0.0) : tensor<5x4xbf16>
+  %c15 = check.literal value(15) : index
+  %c12 = check.literal value(12) : index
+  %c52 = check.literal value(52) : index
+  %c20 = check.literal value(20) : index
+  %tokens = check.literal value(5) : index
+  kernel.launch @qwen_asr_cast_bf16[%c15](%x_f, %x, %c15) : [index](tensor<5x3xf32>, tensor<5x3xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c12](%w_f, %w, %c12) : [index](tensor<4x3xf32>, tensor<4x3xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c52](%p_f, %p, %c52) : [index](tensor<13x4xf32>, tensor<13x4xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c20](%e_f, %exp, %c20) : [index](tensor<5x4xf32>, tensor<5x4xbf16>, index)
+  kernel.launch @test_linear_posemb[%tokens](%x, %w, %w, %p, %out, %tokens) : [index](tensor<5x3xbf16>, tensor<4x3xbf16>, tensor<4x3xbf16>, tensor<13x4xbf16>, tensor<5x4xbf16>, index)
+  check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<5x4xbf16>, tensor<5x4xbf16>
+  check.return
+}
+
+check.case public @layernorm_small_numeric {
+  %x_f = check.file.read.npy path("fixtures/ln_small_input.npy") : tensor<3x8xf32>
+  %w_f = check.file.read.npy path("fixtures/ln_small_weight.npy") : tensor<8xf32>
+  %b_f = check.file.read.npy path("fixtures/ln_small_bias.npy") : tensor<8xf32>
+  %e_f = check.file.read.npy path("fixtures/ln_small_expected.npy") : tensor<3x8xf32>
+  %x = check.generate.fill value(0.0) : tensor<3x8xbf16>
+  %w = check.generate.fill value(0.0) : tensor<8xbf16>
+  %b = check.generate.fill value(0.0) : tensor<8xbf16>
+  %out = check.generate.fill value(0.0) : tensor<3x8xbf16>
+  %exp = check.generate.fill value(0.0) : tensor<3x8xbf16>
+  %c24 = check.literal value(24) : index
+  %c8 = check.literal value(8) : index
+  %tokens = check.literal value(3) : index
+  kernel.launch @qwen_asr_cast_bf16[%c24](%x_f, %x, %c24) : [index](tensor<3x8xf32>, tensor<3x8xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c8](%w_f, %w, %c8) : [index](tensor<8xf32>, tensor<8xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c8](%b_f, %b, %c8) : [index](tensor<8xf32>, tensor<8xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c24](%e_f, %exp, %c24) : [index](tensor<3x8xf32>, tensor<3x8xbf16>, index)
+  kernel.launch @test_layernorm_small[%tokens](%x, %w, %b, %out, %tokens) : [index](tensor<3x8xbf16>, tensor<8xbf16>, tensor<8xbf16>, tensor<3x8xbf16>, index)
+  check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<3x8xbf16>, tensor<3x8xbf16>
+  check.return
+}
+
+check.case public @encoder_attention_windows {
+  %q_f = check.file.read.npy path("fixtures/attn_input_q.npy") : tensor<105x1024xf32>
+  %k_f = check.file.read.npy path("fixtures/attn_input_k.npy") : tensor<105x1024xf32>
+  %v_f = check.file.read.npy path("fixtures/attn_input_v.npy") : tensor<105x1024xf32>
+  %e_f = check.file.read.npy path("fixtures/attn_expected.npy") : tensor<105x1024xf32>
+  %q = check.generate.fill value(0.0) : tensor<105x1024xbf16>
+  %k = check.generate.fill value(0.0) : tensor<105x1024xbf16>
+  %v = check.generate.fill value(0.0) : tensor<105x1024xbf16>
+  %out = check.generate.fill value(0.0) : tensor<105x1024xbf16>
+  %exp = check.generate.fill value(0.0) : tensor<105x1024xbf16>
+  %w = check.generate.fill value(0.0) : tensor<105x16x104xf32>
+  %c = check.literal value(107520) : index
+  %tokens = check.literal value(105) : index
+  kernel.launch @qwen_asr_cast_bf16[%c](%q_f, %q, %c) : [index](tensor<105x1024xf32>, tensor<105x1024xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c](%k_f, %k, %c) : [index](tensor<105x1024xf32>, tensor<105x1024xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c](%v_f, %v, %c) : [index](tensor<105x1024xf32>, tensor<105x1024xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c](%e_f, %exp, %c) : [index](tensor<105x1024xf32>, tensor<105x1024xbf16>, index)
+  kernel.launch @qwen_asr_enc_attn_weights[%tokens](%q, %k, %w, %tokens) : [index](tensor<105x1024xbf16>, tensor<105x1024xbf16>, tensor<105x16x104xf32>, index)
+  kernel.launch @qwen_asr_enc_attn_values[%tokens](%w, %v, %out, %tokens) : [index](tensor<105x16x104xf32>, tensor<105x1024xbf16>, tensor<105x1024xbf16>, index)
+  check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<105x1024xbf16>, tensor<105x1024xbf16>
+  check.return
+}
+
+check.case public @encoder_attention_weights {
+  %q_f = check.file.read.npy path("fixtures/attn13_q.npy") : tensor<13x1024xf32>
+  %k_f = check.file.read.npy path("fixtures/attn13_k.npy") : tensor<13x1024xf32>
+  %e = check.file.read.npy path("fixtures/attn13_weights_expected.npy") : tensor<13x16x104xf32>
+  %q = check.generate.fill value(0.0) : tensor<13x1024xbf16>
+  %k = check.generate.fill value(0.0) : tensor<13x1024xbf16>
+  %w = check.generate.fill value(0.0) : tensor<13x16x104xf32>
+  %c = check.literal value(13312) : index
+  %tokens = check.literal value(13) : index
+  kernel.launch @qwen_asr_cast_bf16[%c](%q_f, %q, %c) : [index](tensor<13x1024xf32>, tensor<13x1024xbf16>, index)
+  kernel.launch @qwen_asr_cast_bf16[%c](%k_f, %k, %c) : [index](tensor<13x1024xf32>, tensor<13x1024xbf16>, index)
+  kernel.launch @qwen_asr_enc_attn_weights[%tokens](%q, %k, %w, %tokens) : [index](tensor<13x1024xbf16>, tensor<13x1024xbf16>, tensor<13x16x104xf32>, index)
+  check.expect.approximate actual(%w) expected(%e) atol(0.002) rtol(0.002) nan(different) : tensor<13x16x104xf32>, tensor<13x16x104xf32>
+  check.return
+}

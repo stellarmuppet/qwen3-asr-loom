@@ -1,0 +1,170 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ROCm/hrx-system/main/loom/py/loom/model/model-card.v1.schema.json",
+  "schema_version": 1,
+  "model": {
+    "id": "Qwen/Qwen3-ASR-1.7B",
+    "name": "Qwen3-ASR-1.7B",
+    "description": "Qwen3-ASR-1.7B speech recognition: 128-bin log-mel front end, 24-layer AuT audio encoder, projector, and 28-layer Qwen3-1.7B decoder with language identification and recognition service ABI 1.",
+    "origin": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen3-ASR-1.7B",
+      "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5"
+    },
+    "license": "Apache-2.0"
+  },
+  "origins": {
+    "checkpoint": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen3-ASR-1.7B",
+      "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5"
+    },
+    "tokenizer": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen3-ASR-1.7B-hf",
+      "revision": "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
+    }
+  },
+  "programs": {
+    "source": {
+      "directory": "program/model",
+      "inputs": [
+        {
+          "path": "program/service/recognition/prepare.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/recognition/service.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/recognition/control.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/recognition/service.h"
+            }
+          ]
+        }
+      ],
+      "libraries": [
+        {
+          "path": "program/model/audio.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/decoder.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/commands.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "services": {
+    "transcription": {
+      "kind": "recognition",
+      "version": 1,
+      "interface": {
+        "input": {
+          "encoding": "f32",
+          "sample_rate": 16000,
+          "channels": 1
+        },
+        "output": "revisable-transcript"
+      },
+      "constraints": {
+        "input_samples": 480000,
+        "audio_tokens": 390,
+        "context_tokens": 1024,
+        "max_output_tokens": 256,
+        "resident_requests": 1
+      }
+    }
+  },
+  "variants": {
+    "bf16": {
+      "description": "Original BF16 checkpoint (tied embedding/lm_head).",
+      "services": {
+        "transcription": {
+          "programs": [
+            "source"
+          ],
+          "parameters": {
+            "model": {
+              "files": [
+                {
+                  "path": "model-00001-of-00002.safetensors",
+                  "origin": "@checkpoint/model-00001-of-00002.safetensors"
+                },
+                {
+                  "path": "model-00002-of-00002.safetensors",
+                  "origin": "@checkpoint/model-00002-of-00002.safetensors"
+                }
+              ]
+            }
+          },
+          "tokenizers": {
+            "text": {
+              "path": "tokenizer.json",
+              "origin": "@tokenizer/tokenizer.json",
+              "format": "huggingface-json"
+            }
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "default": {
+      "service": "transcription",
+      "variant": "bf16",
+      "programs": "source",
+      "execution": {
+        "pending_requests": 4
+      },
+      "memory": {
+        "weights_bytes": 4076193080,
+        "workload": "Resident BF16 parameters with tied embedding/lm_head (one 622 MB matrix), rounded from checkpoint tensor bytes. Request state, KV cache, workspace, tokenizer, compiler, and driver overhead excluded."
+      }
+    },
+    "cpu": {
+      "service": "transcription",
+      "variant": "bf16",
+      "programs": "source",
+      "execution": {
+        "pending_requests": 4
+      },
+      "memory": {
+        "weights_bytes": 4076193080,
+        "workload": "Same BF16 parameters as default; CPU task-device execution with fixed pool backing."
+      }
+    }
+  }
+}

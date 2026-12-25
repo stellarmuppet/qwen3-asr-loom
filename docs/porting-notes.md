@@ -241,33 +241,143 @@
 
 ## Validation record
 
-### 2026-12-24, audio front end + AuT encoder + projector kernels (in progress)
+### 2026-12-25, model commit 76865c2 + docs update (full model + recognition service)
 
-- Front end (`qwen_asr_mel_tables`, `qwen_asr_posemb`, `qwen_asr_fbank_*`)
-  checked against Hugging Face `Qwen3ASRFeatureExtractor` on synthetic 1.0 s
-  and 1.5 s (partial chunk) waveforms: 2 cases pass on `amdgpu://1`
-  (`amdgpu:gfx11-generic`) and `--device=task` (`x86:avx2`) with
-  atol/rtol 0.002 on the normalized F32 log-mel.
-- Template bodies (`conv2d`, BF16 linear with bias/GELU/residual/posemb
-  epilogues, LayerNorm) and windowed encoder attention (104-token windows,
-  including a 105-token two-window boundary) checked against PyTorch BF16/F32
-  references: 6 cases pass on both targets.
-- Production-shape reference checks with actual checkpoint tensors (scratch
-  fixtures, not committed): conv1/conv2/conv3 chain, conv3 packing,
-  conv_out + sinusoidal positions, encoder layer 0 (all 24 layers share the
-  same kernels with different parameter keys), ln_post, and projector pass on
-  both `amdgpu://1` and `--device=task` within BF16 tolerance (conv1 max diff
-  1.5e-5; conv3 one-ulp differences; layer0/projector within 0.05).
-- Compile: all 23 audio kernels compile for `amdgpu:gfx11-generic` and
-  `x86:avx2` with 0 warnings / 0 errors (summary compile reports verified).
-- Access sanitizer: `encoder_kernels_test.loom` passes with
-  `--sanitizer=access` on `amdgpu://1`; the task HAL backend currently
-  rejects sanitizer feature flags 0x3 (recorded limitation, not a kernel
-  failure). `x86:scalar` currently fails scalar float legalization
-  (`LOWERING/034` missing target math policy) and is recorded as the scalar
-  baseline compiler gap; `x86:avx2` is the CPU target validated here.
-- Kernel-level isolated benchmarks: recorded in the bead 2/4 notes once the
-  full model is wired (see below).
+Environment: AMD Radeon PRO W7900 GPU 1 (`amdgpu://1`,
+`amdgpu:gfx11-generic`, power cap 204 W active), AMD Ryzen Threadripper 3970X
+(64 threads, x86-64 AVX2), Loom tip-of-tree from `stellarmuppet/hrx-system`
+`main` @ `ad1e21cf40` (`/home/stella/workspace/venvs/hrx-serve/bin`).
+Model code commit `76865c2` (audio commit `ad90a09`); checkpoint revision
+`7278e1e70fe206f11671096ffdd38061171dd6e5`. Offline reference oracle:
+transformers 5.27.1 checkpoint loader in `scratch/ref/` with local fixtures
+`scratch/audio/{asr_zh,asr_en,bench_short_2s,bench_med_8s,bench_long_20s}.wav`
+(git-ignored, not committed).
+
+#### Static / compile
+
+- 73 kernel roots (`audio.cxx`, `decoder.cxx`, command-specific
+  `qwen_asr_cmd_*` kernels) compiled for `amdgpu:gfx11-generic`
+  (`amdgpu-hsaco`) and `x86:avx2` with **0 errors / 0 warnings** (summary
+  compile reports under `scratch/compile_reports_final/`).
+- 6 VM control roots (`recognition_prepare_v1`,
+  `recognition_prepare_request_v1`, `recognition_prepare_work_v1`,
+  `recognition_prepare_batch_v1`, `recognition_generate_v1`,
+  `recognition_complete_v1`) compiled for `vm:core` with status `OK`.
+- `x86:scalar` remains blocked by the known compiler gap (`LOWERING/034`
+  missing target math policy for `x86.scalar.core` when legalizing
+  `scalar.addf`); `x86:avx2` is the validated CPU target.
+- Model card imports cleanly and registers with 4 command programs;
+  `/v1/models` reports `kind: recognition`, version 1 endpoint
+  `/v1/audio/transcriptions`, `tokenize: true`. Registration compilation is
+  ~0.7 s on both targets.
+
+#### Kernel unit suite
+
+- `test/run_loom_unit.py --loom-bin-dir=/home/stella/workspace/venvs/hrx-serve/bin --device=task`
+  and `--device=amdgpu://1`: `frontend_test.loom` 2 cases (1.0 s and 1.5 s/
+  partial-chunk log-mel vs Hugging Face extractor, atol/rtol 0.002) and
+  `encoder_kernels_test.loom` 6 cases (conv2d, BF16 linear epilogues,
+  layernorm, 104-token windowed attention including a two-window boundary)
+  both pass on both targets (8 cases total).
+- `--sanitizer=access` passes both suites on `amdgpu://1`; the task HAL
+  backend rejects sanitizer feature flags `0x3` (recorded backend limitation,
+  not a kernel failure).
+- Additional front-end check on the 15.05 s English fixture: computed
+  log-mel vs Hugging Face features max abs error `1.10e-4`, mean `4.16e-7`
+  on `1600x128` valid+padded frames.
+
+#### Isolated kernel benchmarks (idle GPU)
+
+Command: `python3 test/run_loom_bench.py --loom-bin-dir=/home/stella/workspace/venvs/hrx-serve/bin --device=amdgpu://1 --measure=dispatch_complete --batch-size=32 --max-batches=50 --output=scratch/bench_kernels.json` (8 checks, all correctness passed/states ok; `scratch/bench_kernels.json`):
+
+| kernel | shape/workload | p50 µs | p90 µs | VGPR | SGPR | occupancy | code B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen_asr_fbank_power` | 3000 frames, 480k samples/30 s | 2480.5 | 2490.8 | 11 | 29 | 100% | 796 |
+| `qwen_asr_enc_layernorm` | 390 tokens, 1024 | 15.2 | 15.9 | 10 | 16 | 100% | 820 |
+| `qwen_asr_enc_fc1` | 390 tokens, 1024->4096 GELU | 1800.7 | 1803.4 | 25 | 36 | 100% | 4388 |
+| `qwen_asr_enc_attn_weights` | 390 tokens, 16 heads, 104 window | 246.3 | 256.3 | 11 | 22 | 100% | 1084 |
+| `qwen_asr_dec_rmsnorm` | 408 tokens, 2048 | 23.2 | 24.3 | 10 | 14 | 100% | 616 |
+| `qwen_asr_dec_q` | 408 tokens, 2048->2048 | 1598.4 | 1599.7 | 27 | 34 | 100% | 2012 |
+| `qwen_asr_dec_gate` | 408 tokens, 2048->6144 | 4914.5 | 5068.7 | 27 | 36 | 100% | 2096 |
+| `qwen_asr_dec_down` | 408 tokens, 6144->2048 residual | 5259.7 | 5728.5 | 27 | 36 | 100% | 2944 |
+
+Compile reports show 0 spills/materialized reloads for these kernels; all use
+the fixed 1024-workgroup portable launch configuration.
+
+#### Full model test server — GPU and CPU
+
+- GPU: `loom-serve --device=amdgpu://1 --pool_backing=elastic
+  --memory_bytes=8gib --workers=8 --model=model.json --preset=default
+  --listen=127.0.0.1:18080`; `/v1/status` ready/idle; parameters
+  reserved `4,076,109,824` B (3.80 GiB), pool peak committed
+  `4,478,763,008` B (4.17 GiB), workspace committed `278,802,432` B
+  (266 MiB), limit 8 GiB.
+- CPU: `loom-serve --device=task --pool_backing=fixed --workers=8
+  --model=model.json --preset=cpu --listen=127.0.0.1:18082`; fixed pool
+  backed (~4.08 GB weights + workspace as above); registration ~0.7 s.
+- `test/smoke_asr.py`: passes on both targets — model metadata, byte-exact
+  prompt tokenizer oracle for no-language/English/Chinese base prompts via
+  `POST /tokenize` (16 tokens for no-language, 19 each for English/Chinese), Chinese JSON and
+  text responses (`甚至出现交易几乎停滞的情况。`, exact on both targets,
+  automatic language stripping), English transcription (WER 0.0556 vs the
+  F32 reference string; stable key phrases verified), 1 s silence -> empty
+  transcript HTTP 200, unsupported language -> HTTP 400 with model still
+  ready.
+- `test/asr_boundary.py`: passes on both targets — empty WAV (0 frames) ->
+  200 empty, 1 s silence -> 200 empty, maximum 480,000 frames (30 s) -> 200
+  with `input_frames=480000`, 480,001 frames -> HTTP 400 `OUT_OF_RANGE` and
+  model remains ready, client disconnect mid-transcription followed by
+  healthy transcript on next request.
+- Note for future tests: prefill `lm_head` must run on one hidden row
+  (`last_hidden`); running it over the full prompt row extent caused an
+  out-of-bounds write and a GPU page fault at long prompts. Fixed in
+  `qwen_asr_cmd_dec_lm_head` and covered by the 30 s boundary case.
+
+#### Quality and latency (`test/bench_asr.py`, concurrency 1)
+
+GPU W7900 (`--warm-repeats 5`; cold = first request after fresh model,
+warm = 5 repeats; client wall from request start to response; server
+`service_ms` within ~0.1-0.5% of client wall). Reference transcript is the
+F32 Hugging Face run on the same PCM; WER uses word tokens for English and
+character tokens for CJK:
+
+| case | audio | cold ms | warm TTFS p50 / p95 ms | RTF p50 | WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| short_2s (zh) | 2.0 s | 524.5 | 214.9 / 216.1 | 0.107 | 0.0000 |
+| med_8s (en) | 8.0 s | 1078.5 | 1071.8 / 1076.2 | 0.134 | 0.0500 |
+| long_20s (mixed) | 20.0 s | 2439.0 | 2455.8 / 2472.9 | 0.123 | 0.0278 |
+
+Weighted WER `0.0323`; all three warm distributions have `min=max` within
+~1-1.5% (5 repeats each). Short-utterance TTFS meets the 250 ms target; the
+8 s and 20 s buckets exceed 500 ms because v0 decodes full context at commit
+with one token per stage (cold TTFS includes the full encode+prefill+decode
+chain). Moonshine bring-up baseline was not re-measured in this run.
+
+CPU task device (`--warm-repeats 1`; same manifest and references):
+
+| case | audio | cold ms | warm TTFS p50 ms | RTF p50 | WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| short_2s (zh) | 2.0 s | 10057.2 | 9395.8 | 4.698 | 0.0000 |
+| med_8s (en) | 8.0 s | 40043.9 | 40261.6 | 5.033 | 0.0500 |
+| long_20s (mixed) | 20.0 s | 84064.1 | 84420.0 | 4.221 | 0.0278 |
+
+GPU/CPU WER is identical per case (`0.0323` weighted). The English/mixed
+differences from the F32 reference are BF16 near-tie punctuation/filler
+tokens (e.g. `Uh huh`/`Mhm`/`Hmm`, `, but`/`. But`); in a BF16 PyTorch
+reference run the first-token logits were exactly tied at 35.5/35.5 between
+two filler token IDs, confirming expected sensitivity rather than a kernel
+logic error. Full zh transcripts match exactly.
+
+#### Known limitations/caveats
+
+- CPU `--sanitizer=access` and `x86:scalar` target baseline are blocked by
+  compiler/backend limitations above (documented, not worked around).
+- No `loom-fetch`-materialized remote card test was run here; local serving
+  used git-ignored symlinks for weights/tokenizer and `model.json` origin
+  metadata. `loom-fetch` asset locking remains for the handoff step.
+- v0 is full-context cold decode; no half-streaming cache, no activity,
+  timestamps, or diarization yet. Offline reference fixture generation is
+  CPU-only and not part of the package runtime.
 
 ## Remaining limits
 
@@ -280,3 +390,5 @@
   boundaries; not implemented in v0).
 - CPU target is correctness/reference and reported RTF only; TTFS budget is
   a W7900 target.
+- GPU BF16 near-tie tokens can vary from a float32 reference; WER numbers
+  above quantify that difference.

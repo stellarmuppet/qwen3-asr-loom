@@ -313,6 +313,14 @@ serving measures HBM traffic.
   (about 1.7–2.4x real-time on the dev host after vectorization); the W7900
   is the low-latency target.
 
+## Generated with
+
+The port, optimization pass, Vulkan trial, validation runs, benchmarks, and
+documentation for this session were generated with **DeepSeek V4.1 Flash
+1214** (`deepseek/deepseek-v4.1-flash-1214`) through
+[OpenRouter](https://openrouter.ai/). For the record, the OpenRouter dashboard
+reports the token cost of this session as **$1.38**.
+
 ## Attribution and license
 
 The weights are distributed by the Qwen team under Apache-2.0. See

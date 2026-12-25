@@ -382,6 +382,51 @@ logic error. Full zh transcripts match exactly.
   timestamps, or diarization yet. Offline reference fixture generation is
   CPU-only and not part of the package runtime.
 
+## Handoff checklist (wave 1 complete)
+
+- Model repo: `https://github.com/stellarmuppet/qwen3-asr-loom` (`main`
+  commits `76865c2`, `db947e2`, `91f867a`; local commits validated before
+  handoff; workspace GitHub proxy policy is read-only, so a human must push
+  when ready).
+- Checkpoint: `Qwen/Qwen3-ASR-1.7B` rev
+  `7278e1e70fe206f11671096ffdd38061171dd6e5`, archived read-only at
+  `/archive/checkpoints/huggingface/Qwen/Qwen3-ASR-1.7B/7278e1e70fe206f11671096ffdd38061171dd6e5/`;
+  tokenizer from `Qwen/Qwen3-ASR-1.7B-hf` rev
+  `bcd2b5b7f32b480ab5790554cfa8347f246a14f3` (`tokenizer.json`).
+  Workspace provenance: `docs/setup.md` repo table + archived checkpoint
+  section; `workspace.toml` lists the package at `sources/qwen3-asr-loom`.
+- Serve commands (dev host tools:
+  `/home/stella/workspace/venvs/hrx-serve/bin/loom-serve`):
+
+  ```sh
+  # GPU 1
+  loom-serve --device=amdgpu://1 --pool_backing=elastic --memory_bytes=8gib \
+    --workers=8 --model=model.json --preset=default --listen=127.0.0.1:18080
+  # CPU
+  loom-serve --device=task --pool_backing=fixed --workers=8 \
+    --model=model.json --preset=cpu --listen=127.0.0.1:18082
+  ```
+
+  For direct local card loading link the two safetensors shards and
+  `tokenizer.json` next to `model.json` (git-ignored); or materialize a
+  standalone card with `loom-fetch model.json --preset=default` (see README).
+- API: `POST /v1/audio/transcriptions` multipart fields `model`
+  (`Qwen/Qwen3-ASR-1.7B`), `file` (WAV/FLAC/MP3 or raw
+  `audio/pcm;rate=16000;channels=1` with `format=f32le|s16le`), optional
+  `language` (30 names/codes), optional `prompt` <=1024 bytes,
+  `response_format=json|text`. 30 s / 480,000 frame limit; 1 resident request,
+  `pending_requests=4`. `/v1/models` reports recognition version 1 and
+  tokenize support.
+- Bench command: `python3 test/bench_asr.py --url <url> --manifest
+  test/bench_cases.json --warm-repeats 5 --json-out <file>` on fixtures
+  `scratch/audio/bench_{short_2s,med_8s,long_20s}.wav`; GPU WER 0.0323
+  weighted, TTFS p50 215/1072/2456 ms for 2/8/20 s; CPU RTF 4.2-5.0x.
+- Recommended wave-2 follow-ups: half-streaming/cached encoder+KV decode,
+  chunked long-audio segmentation beyond 30 s, ForcedAligner word timestamps,
+  0.6B/Confucius4-R2T2 family ports, activity/TTFS budget work for >2 s
+  utterances, and a CPU optimization pass if CPU latency becomes a
+  deployment target.
+
 ## Remaining limits
 
 - v0 is cold full-context decode at utterance commit; no half-streaming
